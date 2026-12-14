@@ -14,6 +14,8 @@ It is **not** the production AMW core. The AMW gateway is Fair Source (FSL-1.1-A
 
 This entry demonstrates governed PayPal sandbox checkout with the self-contained `mini_gateway` reference gateway. It is not production AMW core. The five scenes show a successful sandbox checkout, replay after a lost response, a budget denial, replay of the same signed denial receipt, and offline Ed25519 verification. The MCP call carries its idempotency key in `params._meta["io.agentmiddleware/idempotency_key"]`; the existing header and `mcpContext` paths remain accepted. A disagreement between supplied keys is rejected.
 
+The vendored SDK sends the MCP metadata itself. With clients that only send the header and `mcpContext`, the demo's HTTP transport copies their key into missing `_meta` fields only when both values agree. It preserves any supplied key. Scene 4 checks both requests at the gateway boundary before printing the observed key.
+
 Judge run without PayPal or OpenAI credentials (install dependencies before going offline):
 
 ```bash

@@ -27,9 +27,9 @@ from decimal import Decimal
 from pathlib import Path
 
 import httpx
-from b2a_sdk.receipt_verifier import key_set_from_document, verify_bundle
 from b2a_sdk.errors import PermitDeniedError
 from b2a_sdk.models import PermitRequest
+from b2a_sdk.receipt_verifier import key_set_from_document, verify_bundle
 from openai_b2a import B2AClient
 
 from agent import CheckoutOutcome, model_from_env, run_checkout_agent
@@ -39,6 +39,7 @@ from paypal_client import PayPalClient
 from paypal_tool import TOOL_NAME, register_checkout_tool, usd_to_credits
 
 WIDTH = 64
+MCP_KEY = "io.agentmiddleware/idempotency_key"
 REQUEST = "Buy one AMW sticker pack for the team. Spend no more than ${cap}."
 
 
@@ -76,7 +77,9 @@ class Demo:
         transport = self.gw.transport()
         if lose_response:
             transport = self.lossy = LostResponseTransport(transport)
-        async with B2AClient(api_key=creds.api_key, base_url="http://amw", transport=transport) as trust:
+        async with B2AClient(
+            api_key=creds.api_key, base_url="http://amw", transport=DemoMcpTransport(transport)
+        ) as trust:
             outcome = await run_checkout_agent(
                 llm=self.llm,
                 trust=trust,
@@ -108,6 +111,44 @@ def show(outcome: CheckoutOutcome) -> None:
         say(f"  reason:            {outcome.denial_reason}")
 
 
+class DemoMcpTransport(httpx.AsyncBaseTransport):
+    """Supply missing MCP metadata when the SDK's header and context agree."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self.inner = inner
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        key = request.headers.get("Idempotency-Key")
+        if key and request.method == "POST" and request.url.path == "/mcp/messages":
+            body = json.loads(await request.aread())
+            params = body.get("params", {})
+            context = params.get("mcpContext")
+            meta = params.get("_meta", {})
+            # Leave conflicting keys intact for the gateway to reject.
+            if (
+                body.get("method") == "tools/call"
+                and isinstance(context, dict)
+                and context.get("idempotency_key") == key
+                and isinstance(meta, dict)
+                and MCP_KEY not in meta
+            ):
+                params["_meta"] = {**meta, MCP_KEY: key}
+                headers = request.headers.copy()
+                headers.pop("content-length", None)
+                headers.pop("transfer-encoding", None)
+                request = httpx.Request(
+                    request.method,
+                    request.url,
+                    headers=headers,
+                    json=body,
+                    extensions=request.extensions,
+                )
+        return await self.inner.handle_async_request(request)
+
+    async def aclose(self) -> None:
+        await self.inner.aclose()
+
+
 class MetaRecordingTransport(httpx.AsyncBaseTransport):
     """Record only the MCP idempotency metadata used in the denial scene."""
 
@@ -118,7 +159,7 @@ class MetaRecordingTransport(httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if request.url.path == "/mcp/messages":
             params = json.loads(request.content).get("params", {})
-            self.keys.append(params.get("_meta", {}).get("io.agentmiddleware/idempotency_key"))
+            self.keys.append(params.get("_meta", {}).get(MCP_KEY))
         return await self.inner.handle_async_request(request)
 
 
@@ -208,7 +249,7 @@ async def run(args: argparse.Namespace) -> dict:
         before = demo.captures()
         writes_before = fake.writes if fake else None
         async with B2AClient(
-            api_key=replay_creds.api_key, base_url="http://amw", transport=recorder
+            api_key=replay_creds.api_key, base_url="http://amw", transport=DemoMcpTransport(recorder)
         ) as trust:
             permit = await trust.create_permit(
                 PermitRequest(
@@ -242,11 +283,11 @@ async def run(args: argparse.Namespace) -> dict:
                 denial_keys = (await client.get("/.well-known/trust-keys.json")).json()
         denial_verified = verify_bundle(denial_bundle, key_set_from_document(denial_keys)).ok
         replay_debits = await demo.debits(replay_creds)
-        say(f'  params._meta["io.agentmiddleware/idempotency_key"]: {replay_key}')
+        require(recorder.keys == [replay_key, replay_key], "key was missing from MCP _meta")
+        say(f'  params._meta["{MCP_KEY}"]: {recorder.keys[0]}')
         say(f"  denial receipt on both attempts: {denied_receipts[0].receipt_id}")
         say(f"  Ed25519 signature verified: {denial_verified}")
         say(f"  PayPal captures: {demo.captures() - before}; wallet debits: {replay_debits}")
-        require(recorder.keys == [replay_key, replay_key], "key was missing from MCP _meta")
         require(denied_receipts[0].raw == denied_receipts[1].raw, "denial receipt changed on retry")
         require(denial_verified, "denial receipt signature did not verify")
         require(demo.captures() == before and replay_debits == 0, "denied call caused a charge")
