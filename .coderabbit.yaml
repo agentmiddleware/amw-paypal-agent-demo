@@ -101,7 +101,7 @@ reviews:
         status only, never request or response bodies.
     - path: "mini_gateway/**/*.py"
       instructions: |
-        MIT reference gateway: permits, wallet charges, idempotency and signed receipts.
+        Apache-2.0 reference gateway: permits, wallet charges, idempotency and signed receipts.
         - governance.py order of operations is load-bearing: idempotency lookup, then permit
           check (wallet, expiry, tool, scope, remaining max_credits), then debit + mark in-flight
           in the same transaction, then run, then refund on error and write a signed receipt.

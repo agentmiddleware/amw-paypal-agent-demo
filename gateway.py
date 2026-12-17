@@ -1,4 +1,4 @@
-"""Runs the demo's MIT reference gateway (``mini_gateway``) in this process.
+"""Runs the demo's Apache-2.0 reference gateway (``mini_gateway``) in this process.
 
 The admin key and the receipt signing key are generated fresh for each run and
 held only in this process.
