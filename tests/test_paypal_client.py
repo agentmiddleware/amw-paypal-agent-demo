@@ -23,10 +23,15 @@ def test_blank_key_is_refused():
         paypal_request_id("  ", "capture")
 
 
+def test_network_requires_explicit_opt_in():
+    with pytest.raises(PayPalError, match="sandbox=True"):
+        PayPalClient()
+
+
 def test_missing_credentials_refused(monkeypatch):
     monkeypatch.delenv("PAYPAL_CLIENT_SECRET")
     with pytest.raises(PayPalError):
-        PayPalClient()
+        PayPalClient(sandbox=True)
 
 
 @pytest.mark.parametrize(
@@ -42,12 +47,12 @@ def test_missing_credentials_refused(monkeypatch):
 def test_wrong_origin_refused_before_oauth(monkeypatch, url):
     monkeypatch.setenv("PAYPAL_BASE_URL", url)
     with pytest.raises(PayPalError, match="sandbox origin"):
-        PayPalClient()
+        PayPalClient(sandbox=True)
 
 
 @pytest.mark.parametrize("url", [None, "https://api-m.sandbox.paypal.com/"])
 async def test_sandbox_host_accepted(url):
-    client = PayPalClient(base_url=url)
+    client = PayPalClient(sandbox=True, base_url=url)
     assert client._http.base_url == httpx.URL(url or "https://api-m.sandbox.paypal.com")
     await client.aclose()
 
@@ -67,7 +72,7 @@ def test_card_number_without_expiry_refused(monkeypatch):
     monkeypatch.setenv("PAYPAL_SANDBOX_CARD_NUMBER", "4111111111111111")
     monkeypatch.delenv("PAYPAL_SANDBOX_CARD_EXPIRY", raising=False)
     with pytest.raises(PayPalError, match="EXPIRY"):
-        PayPalClient()
+        PayPalClient(sandbox=True)
 
 
 async def test_secret_not_exposed_in_repr_or_errors():

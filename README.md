@@ -29,7 +29,7 @@ Judge run with PayPal SANDBOX: set `PAYPAL_CLIENT_ID` and `PAYPAL_CLIENT_SECRET`
 
 ```bash
 set -a; . ./.env; set +a
-.venv/bin/python demo.py
+.venv/bin/python demo.py --paypal-sandbox --openai
 ```
 
 The PayPal sandbox card capture path has not been verified against the remote sandbox from this repository. The offline command above is the reproducible judge path.
@@ -85,10 +85,10 @@ With real services, fill in `.env` (copy it from `.env.example`) and load it fir
 
 ```bash
 set -a; . ./.env; set +a
-.venv/bin/python demo.py
+.venv/bin/python demo.py --paypal-sandbox --openai
 ```
 
-The demo uses the PayPal sandbox when both PayPal variables are set, and OpenAI when `OPENAI_API_KEY` is set. Either one can be forced offline with `--mock-paypal` or `--mock-llm`. Add `--json` for a machine readable summary.
+The default run stays offline even when credentials are present. Use `--paypal-sandbox` to enable PayPal sandbox orders and `--openai` to enable model requests. Each flag requires its own credentials and works independently. The original `--mock-paypal` and `--mock-llm` flags still work. Add `--json` for a machine readable summary.
 
 Verify a receipt yourself with the SDK command line tool:
 
@@ -118,7 +118,7 @@ docker compose --profile tests run --rm tests
 
 ## Payment outcomes and recovery
 
-The HTTP client accepts only `https://api-m.sandbox.paypal.com` with an optional trailing slash. A test-only `https://paypal.invalid` origin requires an in-process mock transport. No live payment origin is supported.
+Direct use of the network client requires `PayPalClient(sandbox=True)`. The HTTP client accepts only `https://api-m.sandbox.paypal.com` with an optional trailing slash. A test-only `https://paypal.invalid` origin requires an in-process mock transport. No live payment origin is supported.
 
 The gateway reserves the wallet debit, permit spend and provider operation ID in one SQLite transaction. The ID binds the sandbox app, wallet, tool, input, local key, permit and price. Separate wallets may use the same local key. Replaying an admitted operation with the same wallet, permit, key and inputs returns the stored result. Changing the permit or inputs under the same wallet key is a conflict.
 

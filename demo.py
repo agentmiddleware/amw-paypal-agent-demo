@@ -10,9 +10,8 @@
 5. Offline verification: the receipt from scene 1 is checked against the
    published key set from files on disk, after the gateway has shut down.
 
-PayPal runs against the sandbox when PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET
-are set, otherwise against a local fake. The LLM is OpenAI when
-OPENAI_API_KEY is set, otherwise a scripted model.
+Both providers run offline by default, even when credentials are available.
+Select --paypal-sandbox or --openai to enable each network client.
 """
 
 from __future__ import annotations
@@ -35,7 +34,7 @@ from openai_b2a import B2AClient
 from agent import CheckoutOutcome, model_from_env, run_checkout_agent
 from fakes import FakePayPal, LostResponseTransport, ScriptedLLM
 from gateway import Gateway
-from paypal_client import PayPalClient
+from paypal_client import PayPalClient, PayPalError
 from paypal_tool import TOOL_NAME, register_checkout_tool, usd_to_credits
 
 WIDTH = 64
@@ -172,18 +171,18 @@ async def run(args: argparse.Namespace) -> dict:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    live_paypal = not args.mock_paypal and bool(
-        os.environ.get("PAYPAL_CLIENT_ID") and os.environ.get("PAYPAL_CLIENT_SECRET")
-    )
-    live_llm = not args.mock_llm and bool(os.environ.get("OPENAI_API_KEY"))
+    live_paypal = getattr(args, "paypal_sandbox", False)
+    live_llm = getattr(args, "openai", False)
+    if live_llm and not os.environ.get("OPENAI_API_KEY", "").strip():
+        raise SystemExit("--openai requires OPENAI_API_KEY")
     fake = None
     if live_paypal:
-        paypal = PayPalClient()
+        try:
+            paypal = PayPalClient(sandbox=True)
+        except PayPalError as exc:
+            raise SystemExit(str(exc)) from exc
     else:
         fake = FakePayPal()
-        # Placeholder credentials for the fake only; nothing leaves the process.
-        os.environ["PAYPAL_CLIENT_ID"] = "offline-placeholder-id"
-        os.environ["PAYPAL_CLIENT_SECRET"] = "offline-placeholder-secret"
         paypal = PayPalClient(base_url="https://paypal.invalid", transport=fake.transport())
     if live_llm:
         from openai import AsyncOpenAI
@@ -335,13 +334,19 @@ async def run(args: argparse.Namespace) -> dict:
     return summary
 
 
-def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--mock-paypal", action="store_true", help="use the offline PayPal fake")
-    parser.add_argument("--mock-llm", action="store_true", help="use the scripted LLM")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False
+    )
+    paypal = parser.add_mutually_exclusive_group()
+    paypal.add_argument("--paypal-sandbox", action="store_true", help="send orders to PayPal sandbox")
+    paypal.add_argument("--mock-paypal", action="store_true", help="use the offline PayPal fake (default)")
+    llm = parser.add_mutually_exclusive_group()
+    llm.add_argument("--openai", action="store_true", help="send model requests to OpenAI")
+    llm.add_argument("--mock-llm", action="store_true", help="use the scripted LLM (default)")
     parser.add_argument("--out", default="out", help="where receipt files are written")
     parser.add_argument("--json", action="store_true", help="print a JSON summary at the end")
-    return parser.parse_args()
+    return parser.parse_args(argv)
 
 
 def main() -> None:

@@ -1,4 +1,4 @@
-"""Offline stand-ins used by the tests and by demo.py when credentials are absent.
+"""Offline stand-ins used by the tests and by the default demo run.
 
 * FakePayPal: an in-process PayPal Orders v2 sandbox that honors
   PayPal-Request-Id the way PayPal documents it (same id, same response, no

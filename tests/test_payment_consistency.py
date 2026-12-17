@@ -58,7 +58,7 @@ async def test_local_key_is_scoped_to_wallet_and_operation(live_gateway, fake_pa
 
 async def test_merchant_namespace_uses_client_id_not_secret(monkeypatch, fake_paypal):
     async def scope():
-        client = PayPalClient(base_url="https://paypal.invalid", transport=fake_paypal.transport())
+        client = PayPalClient(sandbox=True, transport=fake_paypal.transport())
         await client.aclose()
         return client.merchant_scope
 
