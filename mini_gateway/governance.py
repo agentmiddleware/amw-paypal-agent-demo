@@ -12,8 +12,8 @@ Order of operations for ``tools/call``:
    here, before the tool runs and before any charge.
 3. The wallet is debited and the key is marked in flight, in the same
    transaction as the checks above.
-4. The tool runs. If it raises, the charge is refunded. Either way a signed
-   receipt is written and the response is stored under the key.
+4. The tool runs. Definite failures refund the charge. DeliveryUncertain
+   holds it for reconciliation. Each outcome gets a signed, replayable receipt.
 
 If the tool is cancelled midway (or the process dies), nobody knows whether
 its side effect happened. The charge is kept, the key is marked
@@ -30,7 +30,7 @@ from typing import Any
 
 from .signing import Signer, sha256_hex
 from .store import COMPLETED, DELIVERY_UNCERTAIN, IN_FLIGHT, Store, new_id, now
-from .tools import LocalTool, ToolRegistry
+from .tools import DeliveryUncertain, LocalTool, ToolRegistry
 
 MAX_KEY_LENGTH = 128
 
@@ -196,6 +196,19 @@ class Governor:
                 "credits": str(price),
                 "ledger_entry_id": entry_id,
             }
+            if tool.provider_scope and tool.idempotency_key_arg:
+                # Keep the existing request hash for replay across upgrades.
+                # Only new admissions send the scoped ID to the provider. The
+                # request hash binds the wallet, tool, key and original inputs.
+                provider_id = sha256_hex({
+                    "version": 1,
+                    "scope": tool.provider_scope,
+                    "request_hash": request_hash,
+                    "permit_id": permit_id,
+                    "credits": op["credits"],
+                })
+                op["provider_operation_id"] = provider_id
+                arguments[tool.idempotency_key_arg] = provider_id
             self.store.insert_operation(**op)
         return None, (tool, op, arguments)
 
@@ -220,6 +233,11 @@ class Governor:
         price = Decimal(op["credits"])
         try:
             result = await tool.func(**arguments)
+        except DeliveryUncertain as exc:
+            envelope = self.mark_uncertain(
+                op, key_id=caller["key_id"], provider_reference=exc.provider_reference
+            )
+            return dict(envelope, id=request_id)
         except Exception as exc:
             with self.store.transaction():
                 refund_id = self.store.move(
@@ -263,12 +281,18 @@ class Governor:
             self.store.finish_operation(op["wallet_id"], op["idempotency_key"], COMPLETED, envelope)
         return envelope
 
-    def mark_uncertain(self, op: dict, *, key_id: str | None = None) -> None:
+    def mark_uncertain(
+        self, op: dict, *, key_id: str | None = None, provider_reference: str | None = None
+    ) -> dict:
         """Keep the charge, sign a ``delivery_uncertain`` receipt, store it."""
         with self.store.transaction():
             receipt = self.write_receipt(op, outcome=DELIVERY_UNCERTAIN, charged=Decimal(op["credits"]), key_id=key_id)
-            envelope = rpc_error(None, UNCERTAIN, DELIVERY_UNCERTAIN, {"receipt": receipt})
+            data = {"receipt": receipt}
+            if provider_reference:
+                data["provider_reference"] = provider_reference
+            envelope = rpc_error(None, UNCERTAIN, DELIVERY_UNCERTAIN, data)
             self.store.finish_operation(op["wallet_id"], op["idempotency_key"], DELIVERY_UNCERTAIN, envelope)
+            return envelope
 
     def recover(self) -> int:
         """On start: keys left in flight by a dead process become uncertain."""

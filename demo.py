@@ -88,6 +88,10 @@ class Demo:
                 cap_usd=cap,
                 request=REQUEST.format(cap=cap),
             )
+        if outcome.status == "delivery_uncertain":
+            show(outcome)
+            say(f"  Keep the operation journal at {self.gw._gw.db_path}")
+            raise SystemExit("Checkout outcome unknown. Do not start a new run to retry it.")
         return creds, outcome
 
     async def debits(self, creds) -> int:
@@ -211,6 +215,7 @@ async def run(args: argparse.Namespace) -> dict:
         scene("Scene 2: response lost after capture, then retry")
         before = demo.captures()
         creds2, retried = await demo.checkout("agent-retry", price, lose_response=True)
+        require(retried.status == "captured" and retried.attempts == 2, "retry did not recover")
         say("  First attempt: gateway charged, PayPal captured, receipt written,")
         say("  then the response timed out before it reached the agent.")
         say("  a retry with the same key returns the original receipt instead of dispatching again.")
@@ -222,7 +227,6 @@ async def run(args: argparse.Namespace) -> dict:
         say(f"  receipt returned on retry:     {retried.receipt.receipt_id}")
         say(f"  PayPal captures for this checkout: {new_captures}")
         say(f"  Wallet debits for this checkout: {debits}")
-        require(retried.status == "captured" and retried.attempts == 2, "retry did not recover")
         require(lost_receipt_id == retried.receipt.receipt_id, "retry returned a different receipt")
         require(new_captures == 1, f"expected one PayPal capture, saw {new_captures}")
         require(debits == 1, "a retry produced a second wallet debit")

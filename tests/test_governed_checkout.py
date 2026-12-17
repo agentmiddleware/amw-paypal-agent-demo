@@ -102,7 +102,7 @@ async def test_cross_wallet_call_is_refused_before_paypal(live_gateway, fake_pay
     assert await _tool_debits(live_gateway, attacker) == 0
 
 
-async def test_capture_with_lost_responses_is_looked_up_not_refunded(live_gateway, fake_paypal):
+async def test_capture_with_lost_responses_is_looked_up_not_refunded(live_gateway, fake_paypal, paypal):
     # PayPal captures but both capture responses are lost. The tool must not
     # raise (the gateway would refund the credits while the money moved).
     fake_paypal.drop_capture_responses = 2
@@ -110,6 +110,7 @@ async def test_capture_with_lost_responses_is_looked_up_not_refunded(live_gatewa
 
     assert outcome.status == "captured"
     assert outcome.payment["capture_status"] == "COMPLETED"
+    assert paypal.distinct_captures == 1
     assert fake_paypal.captures == ["CAPTURE-0001"]
     assert await _balance(live_gateway, creds) == Decimal("7500")  # 10000 minus one 2500 charge
 
@@ -133,12 +134,14 @@ async def test_model_cannot_choose_the_paypal_request_id(live_gateway, fake_payp
             )
             return completion
 
-    _, outcome = await _checkout(live_gateway, agent_id="inject", cap=PRICE, llm=InjectingLLM())
+    creds, outcome = await _checkout(live_gateway, agent_id="inject", cap=PRICE, llm=InjectingLLM())
 
     assert outcome.status == "captured"
     assert outcome.payment["amount"] == "25.00"
-    expected = paypal_request_id(f"oai-{outcome.tool_call_id}", "capture")
-    assert expected in fake_paypal._replays
+    key = f"oai-{outcome.tool_call_id}"
+    op = live_gateway._gw.store.get_operation(creds.wallet_id, key)
+    assert paypal_request_id(op["provider_operation_id"], "capture") in fake_paypal._replays
+    assert paypal_request_id(key, "capture") not in fake_paypal._replays
     assert paypal_request_id("attacker-chosen", "capture") not in fake_paypal._replays
 
 

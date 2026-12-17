@@ -18,7 +18,12 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from b2a_sdk.errors import AgentMiddlewareError, PermitDeniedError, TransportError
+from b2a_sdk.errors import (
+    AgentMiddlewareError,
+    DeliveryUncertainError,
+    PermitDeniedError,
+    TransportError,
+)
 from b2a_sdk.models import Receipt
 from openai_b2a import B2AClient, GovernedToolRunner, normalize_tool_call
 from openai_b2a.runner import operation_key_for
@@ -47,7 +52,7 @@ def model_from_env() -> str:
 
 @dataclass
 class CheckoutOutcome:
-    status: str  # "captured", "denied", "failed" or "no_tool_call"
+    status: str  # "captured", "delivery_uncertain", "denied", "failed" or "no_tool_call"
     tool_call_id: str | None = None
     receipt: Receipt | None = None
     payment: dict[str, Any] | None = None
@@ -112,6 +117,17 @@ async def run_checkout_agent(
             if attempt == max_attempts:
                 raise
             continue
+        except DeliveryUncertainError as exc:
+            # The SDK already parsed the error receipt. Do not issue another
+            # gateway request while handling an uncertain payment.
+            data = exc.payload["error"]["data"]
+            return CheckoutOutcome(
+                status="delivery_uncertain",
+                tool_call_id=call.id,
+                receipt=Receipt.from_dict(data["receipt"]),
+                denial_reason="Credits held. Reconcile with PayPal before another checkout.",
+                attempts=attempt,
+            )
         except PermitDeniedError as exc:
             return CheckoutOutcome(
                 status="denied",

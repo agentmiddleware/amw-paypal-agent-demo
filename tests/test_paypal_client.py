@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 from decimal import Decimal
 
+import httpx
 import pytest
 
 from fakes import FakePayPal
@@ -30,16 +31,36 @@ def test_missing_credentials_refused(monkeypatch):
 
 @pytest.mark.parametrize(
     "url",
-    ["http://api-m.sandbox.paypal.com", "https://paypal.com.attacker.example", "https://example.com"],
+    [
+        "http://api-m.sandbox.paypal.com", "https://paypal.com.attacker.example", "https://example.com",
+        "https://api-m.paypal.com", "https://paypal.com", "https://sandbox.paypal.com",
+        "https://api-m.sandbox.paypal.com:8443", "https://user@api-m.sandbox.paypal.com",
+        "https://api-m.sandbox.paypal.com/path", "https://api-m.sandbox.paypal.com?query=1",
+        "https://api-m.sandbox.paypal.com#fragment", "https://paypal.invalid", "",
+    ],
 )
-def test_credentials_only_sent_to_https_paypal_hosts(monkeypatch, url):
+def test_wrong_origin_refused_before_oauth(monkeypatch, url):
     monkeypatch.setenv("PAYPAL_BASE_URL", url)
-    with pytest.raises(PayPalError, match="https paypal.com"):
+    with pytest.raises(PayPalError, match="sandbox origin"):
         PayPalClient()
 
 
-def test_sandbox_default_host_accepted():
-    assert "api-m.sandbox.paypal.com" in repr(PayPalClient())
+@pytest.mark.parametrize("url", [None, "https://api-m.sandbox.paypal.com/"])
+async def test_sandbox_host_accepted(url):
+    client = PayPalClient(base_url=url)
+    assert client._http.base_url == httpx.URL(url or "https://api-m.sandbox.paypal.com")
+    await client.aclose()
+
+
+async def test_only_offline_mock_transport_allows_fake_origin():
+    transport = httpx.AsyncHTTPTransport()
+    try:
+        with pytest.raises(PayPalError, match="sandbox origin"):
+            PayPalClient(base_url="https://paypal.invalid", transport=transport)
+        with pytest.raises(PayPalError, match="sandbox origin"):
+            PayPalClient(base_url="https://api-m.paypal.com", transport=FakePayPal().transport())
+    finally:
+        await transport.aclose()
 
 
 def test_card_number_without_expiry_refused(monkeypatch):
