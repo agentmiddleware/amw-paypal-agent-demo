@@ -77,7 +77,7 @@ def test_card_number_without_expiry_refused(monkeypatch):
 
 async def test_secret_not_exposed_in_repr_or_errors():
     fake = FakePayPal()
-    client = PayPalClient(base_url="https://paypal.invalid", transport=fake.transport())
+    client = PayPalClient(sandbox=True, transport=fake.transport())
     assert "test-client-secret-do-not-log" not in repr(client)
     with pytest.raises(PayPalError) as excinfo:
         await client.capture_order("ORDER-missing", amw_idempotency_key="oai-call_x")
