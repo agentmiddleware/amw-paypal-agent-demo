@@ -21,12 +21,33 @@ import httpx
 
 SANDBOX_BASE_URL = "https://api-m.sandbox.paypal.com"
 
+# Provider fields can contain arbitrary text. Only these Orders API names
+# are safe to expose to callers or include in an exception message.
+_SAFE_ERROR_NAMES = frozenset({
+    "AUTHENTICATION_FAILURE",
+    "INTERNAL_SERVER_ERROR",
+    "INVALID_REQUEST",
+    "NOT_AUTHORIZED",
+    "RATE_LIMIT_REACHED",
+    "RESOURCE_NOT_FOUND",
+    "SERVICE_UNAVAILABLE",
+    "UNPROCESSABLE_ENTITY",
+})
+
 
 class PayPalError(Exception):
     """A PayPal call failed. Never include credentials or response bodies."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, ambiguous: bool = False) -> None:
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        ambiguous: bool = False,
+        name: object = None,
+    ) -> None:
+        self.name = name if isinstance(name, str) and name in _SAFE_ERROR_NAMES else None
+        super().__init__(f"{message} ({self.name})" if self.name else message)
         self.status_code = status_code
         # True when we cannot rule out a completed side effect.
         self.ambiguous = ambiguous
@@ -174,7 +195,10 @@ class PayPalClient:
                 and details[0].get("issue") in ("ORDER_NOT_APPROVED", "INSTRUMENT_DECLINED", "CARD_DECLINED")
             )
             raise PayPalError(
-                f"PayPal {path} failed", status_code=response.status_code, ambiguous=not declined
+                "PayPal request failed",
+                status_code=response.status_code,
+                ambiguous=not declined,
+                name=body.get("name") if isinstance(body, dict) else None,
             )
         capture_id = completed_capture_id(body)
         if capture_id:

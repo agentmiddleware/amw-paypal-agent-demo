@@ -160,6 +160,9 @@ async def test_lost_capture_with_inconclusive_lookup_is_signed_and_replayed(
         "order_amount",
         "missing_amount",
         "invalid_amount",
+        "no_amounts",
+        "excess_precision",
+        "null_unit_amount",
     ],
 )
 async def test_unverified_capture_never_becomes_signed_success(live_gateway, fake_paypal, monkeypatch, mode):
@@ -194,6 +197,13 @@ async def test_unverified_capture_never_becomes_signed_success(live_gateway, fak
             del capture["amount"]
         elif mode == "invalid_amount":
             capture["amount"] = dict(capture["amount"], value="NaN")
+        elif mode == "no_amounts":
+            del unit["amount"], capture["amount"]
+        elif mode == "excess_precision":
+            del unit["amount"]
+            capture["amount"] = dict(capture["amount"], value="25.000")
+        elif mode == "null_unit_amount":
+            unit["amount"] = None
         return status, order
 
     monkeypatch.setattr(fake_paypal, "_capture", change)
@@ -202,6 +212,51 @@ async def test_unverified_capture_never_becomes_signed_success(live_gateway, fak
     assert result.payment is None
     assert result.attempts == len(fake_paypal.captures) == 1
     assert await _balance(live_gateway, creds) == 7500
+
+
+@pytest.mark.parametrize("source", ["create", "capture", "lookup"])
+async def test_completed_capture_without_unit_total(live_gateway, fake_paypal, paypal, monkeypatch, source):
+    original_capture = fake_paypal._capture
+
+    def capture(order_id):
+        status, order = original_capture(order_id)
+        del order["purchase_units"][0]["amount"]
+        return status, order
+
+    monkeypatch.setattr(fake_paypal, "_capture", capture)
+    if source == "create":
+        original_create = fake_paypal._create
+
+        def create(body):
+            _, order = original_create(body)
+            return capture(order["id"])
+
+        monkeypatch.setattr(fake_paypal, "_create", create)
+    elif source == "lookup":
+        fake_paypal.drop_capture_responses = 2
+
+    creds, outcome = await _checkout(live_gateway, agent_id="verified-total", cap=PRICE)
+    assert outcome.status == "captured"
+    assert outcome.payment["amount"] == "25.00"
+    assert outcome.payment["currency"] == "USD"
+    assert fake_paypal.captures == [outcome.payment["capture_id"]]
+    assert paypal.capture_requests == {"create": 0, "capture": 1, "lookup": 2}[source]
+    assert await _balance(live_gateway, creds) == 7500
+
+
+async def test_missing_total_before_capture_stops_dispatch(live_gateway, fake_paypal, paypal, monkeypatch):
+    original_create = fake_paypal._create
+
+    def create(body):
+        status, order = original_create(body)
+        del order["purchase_units"][0]["amount"]
+        return status, order
+
+    monkeypatch.setattr(fake_paypal, "_create", create)
+    _, outcome = await _checkout(live_gateway, agent_id="missing-total", cap=PRICE)
+    assert outcome.status == "delivery_uncertain"
+    assert paypal.capture_requests == 0
+    assert not fake_paypal.captures
 
 
 @pytest.mark.parametrize("mode", ["lost", "completed", "amount"])

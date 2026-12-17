@@ -55,10 +55,10 @@ def build_checkout_tool(paypal: PayPalClient, *, price_usd: Decimal, currency: s
                 amw_idempotency_key=amw_idempotency_key,
             )
             order_id = _identifier(order.get("id"))
-            unit = _purchase_unit(order, order_id, price_usd, currency)
             if order.get("status") == "COMPLETED":
                 captured = order  # A card payment may finish during creation.
             else:
+                unit = _purchase_unit(order, order_id, price_usd, currency)
                 if order.get("status") not in ("CREATED", "APPROVED") or unit.get("payments"):
                     raise DeliveryUncertain(provider_reference=order_id)
                 captured = await _capture_or_lookup(paypal, order_id, amw_idempotency_key)
@@ -135,7 +135,10 @@ def _purchase_unit(order: dict, order_id: str, price: Decimal, currency: str) ->
     if order.get("id") != order_id or not isinstance(units, list) or len(units) != 1:
         raise ValueError("unexpected PayPal order")
     unit = units[0]
-    _check_amount(unit["amount"], price, currency)
+    # Before capture we need the order total. A completed order can omit
+    # it, but the caller always verifies the actual capture amount.
+    if order.get("status") != "COMPLETED" or "amount" in unit:
+        _check_amount(unit["amount"], price, currency)
     return unit
 
 
