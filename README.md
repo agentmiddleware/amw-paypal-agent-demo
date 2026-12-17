@@ -90,10 +90,12 @@ set -a; . ./.env; set +a
 
 The default run stays offline even when credentials are present. Use `--paypal-sandbox` to enable PayPal sandbox orders and `--openai` to enable model requests. Each flag requires its own credentials and works independently. The original `--mock-paypal` and `--mock-llm` flags still work. Add `--json` for a machine readable summary.
 
-Verify a receipt yourself with the SDK command line tool:
+Scene 5 prints the verification command for the exact files written. The JSON summary includes `bundle_path` and `keys_path`. To check each new receipt with the SDK, run
 
 ```bash
-.venv/bin/b2a-verify-receipt --bundle "$(ls -t out/rcpt_*.json | head -n 1)" --keys out/trust-keys.json
+for keys in out/trust-keys-rcpt_*.json; do
+    .venv/bin/b2a-verify-receipt --bundle "out/${keys#out/trust-keys-}" --keys "$keys"
+done
 ```
 
 Tests (always offline; a guard fails any test that opens a network connection):
@@ -134,7 +136,7 @@ Before upgrading an existing database, stop its sole writer, save a backup and r
 
 * The gateway prices a tool per call from its registration, not from the call arguments. That is why the merchant fixes the price at registration and the permit cap is compared against it.
 * Recovery of interrupted operations requires opening the same SQLite database. The operation journal lives in a temporary directory and can be lost when that directory is cleared.
-* The signing key is generated per run and lives only in memory, so receipts from an earlier run verify only against the `trust-keys.json` saved from that run.
+* A fresh private signing key lives in memory for each run. Keep each `<receipt_id>.json` with its `trust-keys-<receipt_id>.json` public key snapshot. Older runs need their original `trust-keys.json`. New runs leave that file untouched and cannot recover a lost snapshot.
 * SQLite is used from one event loop with one connection. That is right for a demo running in one process and wrong for a multi process server.
 * `GovernedToolRunner` stores operation records in memory in this demo. A real agent that must survive a crash should pass `JsonFileOperationKeyStore` or its own store.
 

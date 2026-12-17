@@ -2,9 +2,11 @@
 
 import json
 import os
+from pathlib import Path
 
 import httpx
 import pytest
+from b2a_sdk.receipt_verifier import key_set_from_document, verify_bundle
 
 from demo import DemoMcpTransport, parse_args, run
 from paypal_client import PayPalClient
@@ -24,6 +26,26 @@ async def test_offline_demo_prints_retry_wording(tmp_path, capsys, monkeypatch):
     assert summary["retry_debits"] == 1
     assert summary["denial_replay_verified"] is True
     assert summary["denial_replay_debits"] == 0
+
+
+async def test_each_receipt_keeps_its_public_key_snapshot(tmp_path):
+    args = parse_args(["--out", str(tmp_path)])
+    first = await run(args)
+    # Simulate an output directory that also holds a legacy snapshot.
+    legacy = tmp_path / "trust-keys.json"
+    first_keys = Path(first["keys_path"]).read_bytes()
+    legacy.write_bytes(first_keys)
+    second = await run(args)
+    assert legacy.read_bytes() == first_keys
+    assert first["keys_path"] != second["keys_path"]
+    assert first["bundle_path"] != second["bundle_path"]
+    for run_result, other in [(first, second), (second, first)]:
+        bundle = json.loads(Path(run_result["bundle_path"]).read_bytes())
+        assert bundle["receipt_id"] == run_result["happy_receipt_id"]
+        keys = key_set_from_document(json.loads(Path(run_result["keys_path"]).read_bytes()))
+        other_keys = key_set_from_document(json.loads(Path(other["keys_path"]).read_bytes()))
+        assert verify_bundle(bundle, keys).ok
+        assert not verify_bundle(bundle, other_keys).ok
 
 
 async def test_credentials_do_not_enable_network_or_change_in_offline_demo(tmp_path, monkeypatch):

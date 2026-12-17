@@ -308,9 +308,13 @@ async def run(args: argparse.Namespace) -> dict:
             bundle = (await client.get(f"/v1/receipts/{receipt_id}/portable")).json()
             keys = (await client.get("/.well-known/trust-keys.json")).json()
         bundle_path = out_dir / f"{receipt_id}.json"
-        keys_path = out_dir / "trust-keys.json"
-        bundle_path.write_text(json.dumps(bundle, indent=2))
-        keys_path.write_text(json.dumps(keys, indent=2))
+        # Each gateway has a new signer. Publish the matching public keys
+        # before the receipt, leaving earlier runs and legacy keys untouched.
+        keys_path = out_dir / f"trust-keys-{receipt_id}.json"
+        with keys_path.open("x", encoding="utf-8") as snapshot:
+            json.dump(keys, snapshot, indent=2)
+        with bundle_path.open("x", encoding="utf-8") as receipt_file:
+            json.dump(bundle, receipt_file, indent=2)
     finally:
         gw.registry.unregister_local(TOOL_NAME)
         await gw.stop()
@@ -330,7 +334,10 @@ async def run(args: argparse.Namespace) -> dict:
     require(not forged.ok, "an edited receipt verified")
     say()
     say(f"  Same check with the SDK CLI: b2a-verify-receipt --bundle {bundle_path} --keys {keys_path}")
-    summary.update(offline_verified=result.ok, edited_copy=forged.status.value)
+    summary.update(
+        offline_verified=result.ok, edited_copy=forged.status.value,
+        bundle_path=str(bundle_path), keys_path=str(keys_path),
+    )
     return summary
 
 
