@@ -1,6 +1,6 @@
 """Minimal PayPal Orders v2 client for the sandbox.
 
-Credentials come only from the environment (PAYPAL_CLIENT_ID and
+Sandbox credentials come only from the environment (PAYPAL_CLIENT_ID and
 PAYPAL_CLIENT_SECRET). They are never logged, never put in exception text and
 never shown by repr().
 
@@ -77,31 +77,39 @@ def _unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 class PayPalClient:
     """Sandbox OAuth, create order, capture order.
 
-    ``transport`` exists so tests can route calls to an in-process fake.
+    Network calls require an explicit ``sandbox=True``. The offline demo
+    uses a mock transport and never loads sandbox credentials.
     Network timeouts on a write are retried with the same PayPal-Request-Id.
     """
 
     def __init__(
         self,
         *,
+        sandbox: bool = False,
         base_url: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 15.0,
         max_attempts: int = 2,
     ) -> None:
-        client_id = os.environ.get("PAYPAL_CLIENT_ID", "").strip()
-        client_secret = os.environ.get("PAYPAL_CLIENT_SECRET", "").strip()
-        if not client_id or not client_secret:
-            raise PayPalError("PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET must be set")
-        if os.environ.get("PAYPAL_SANDBOX_CARD_NUMBER", "").strip() and not os.environ.get(
-            "PAYPAL_SANDBOX_CARD_EXPIRY", ""
-        ).strip():
-            raise PayPalError("PAYPAL_SANDBOX_CARD_EXPIRY must be set with the card number")
         if base_url is None:
             base_url = os.environ.get("PAYPAL_BASE_URL", SANDBOX_BASE_URL)
         offline = isinstance(transport, httpx.MockTransport) and base_url == "https://paypal.invalid"
-        if not offline and base_url not in (SANDBOX_BASE_URL, SANDBOX_BASE_URL + "/"):
-            raise PayPalError(f"PAYPAL_BASE_URL must be the sandbox origin {SANDBOX_BASE_URL}")
+        if offline and not sandbox:
+            client_id, client_secret = "offline-placeholder-id", "offline-placeholder-secret"
+            self._card_number = self._card_expiry = ""
+        else:
+            if base_url not in (SANDBOX_BASE_URL, SANDBOX_BASE_URL + "/"):
+                raise PayPalError(f"PAYPAL_BASE_URL must be the sandbox origin {SANDBOX_BASE_URL}")
+            if sandbox is not True:
+                raise PayPalError("PayPal network access requires sandbox=True")
+            client_id = os.environ.get("PAYPAL_CLIENT_ID", "").strip()
+            client_secret = os.environ.get("PAYPAL_CLIENT_SECRET", "").strip()
+            if not client_id or not client_secret:
+                raise PayPalError("PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET must be set")
+            self._card_number = os.environ.get("PAYPAL_SANDBOX_CARD_NUMBER", "").strip()
+            self._card_expiry = os.environ.get("PAYPAL_SANDBOX_CARD_EXPIRY", "").strip()
+            if self._card_number and not self._card_expiry:
+                raise PayPalError("PAYPAL_SANDBOX_CARD_EXPIRY must be set with the card number")
         if max_attempts < 1:
             raise ValueError("max_attempts must be positive")
         # The sandbox app identifies the configured merchant. Never persist
@@ -226,12 +234,11 @@ class PayPalClient:
         # With a sandbox test card as the payment source PayPal can process
         # the order without that approval step. Not verified against the live
         # sandbox; see README.
-        card_number = os.environ.get("PAYPAL_SANDBOX_CARD_NUMBER", "").strip()
-        if card_number:
+        if self._card_number:
             body["payment_source"] = {
                 "card": {
-                    "number": card_number,
-                    "expiry": os.environ.get("PAYPAL_SANDBOX_CARD_EXPIRY", "").strip(),
+                    "number": self._card_number,
+                    "expiry": self._card_expiry,
                 }
             }
         return await self._post(

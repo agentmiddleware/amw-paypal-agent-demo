@@ -29,7 +29,7 @@ Judge run with PayPal SANDBOX: set `PAYPAL_CLIENT_ID` and `PAYPAL_CLIENT_SECRET`
 
 ```bash
 set -a; . ./.env; set +a
-.venv/bin/python demo.py
+.venv/bin/python demo.py --paypal-sandbox --openai
 ```
 
 The PayPal sandbox card capture path has not been verified against the remote sandbox from this repository. The offline command above is the reproducible judge path.
@@ -73,6 +73,8 @@ python3 -m venv .venv
 
 `requirements.txt` installs the two vendored SDKs from `vendor/` and this project, all editable, plus their PyPI dependencies. With `uv` it is `uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt`.
 
+Source archives include both vendored SDK sources and their licenses. Unpack the archive and run the same installation command from its root. The demo wheel alone requires the SDKs to be installed separately. CI runs the offline tests in a clean environment from the archive, then exercises the installed wheel.
+
 ## Run
 
 Fully offline (no credentials needed):
@@ -85,15 +87,17 @@ With real services, fill in `.env` (copy it from `.env.example`) and load it fir
 
 ```bash
 set -a; . ./.env; set +a
-.venv/bin/python demo.py
+.venv/bin/python demo.py --paypal-sandbox --openai
 ```
 
-The demo uses the PayPal sandbox when both PayPal variables are set, and OpenAI when `OPENAI_API_KEY` is set. Either one can be forced offline with `--mock-paypal` or `--mock-llm`. Add `--json` for a machine readable summary.
+The default run stays offline even when credentials are present. Use `--paypal-sandbox` to enable PayPal sandbox orders and `--openai` to enable model requests. Each flag requires its own credentials and works independently. The original `--mock-paypal` and `--mock-llm` flags still work. Add `--json` for a machine readable summary.
 
-Verify a receipt yourself with the SDK command line tool:
+Scene 5 prints the verification command for the exact files written. The JSON summary includes `bundle_path` and `keys_path`. To check each new receipt with the SDK, run
 
 ```bash
-.venv/bin/b2a-verify-receipt --bundle "$(ls -t out/rcpt_*.json | head -n 1)" --keys out/trust-keys.json
+for keys in out/trust-keys-rcpt_*.json; do
+    .venv/bin/b2a-verify-receipt --bundle "out/${keys#out/trust-keys-}" --keys "$keys"
+done
 ```
 
 Tests (always offline; a guard fails any test that opens a network connection):
@@ -118,7 +122,7 @@ docker compose --profile tests run --rm tests
 
 ## Payment outcomes and recovery
 
-The HTTP client accepts only `https://api-m.sandbox.paypal.com` with an optional trailing slash. A test-only `https://paypal.invalid` origin requires an in-process mock transport. No live payment origin is supported.
+Direct use of the network client requires `PayPalClient(sandbox=True)`. The HTTP client accepts only `https://api-m.sandbox.paypal.com` with an optional trailing slash. A test-only `https://paypal.invalid` origin requires an in-process mock transport. No live payment origin is supported.
 
 The gateway reserves the wallet debit, permit spend and provider operation ID in one SQLite transaction. The ID binds the sandbox app, wallet, tool, input, local key, permit and price. Separate wallets may use the same local key. Replaying an admitted operation with the same wallet, permit, key and inputs returns the stored result. Changing the permit or inputs under the same wallet key is a conflict.
 
@@ -134,7 +138,7 @@ Before upgrading an existing database, stop its sole writer, save a backup and r
 
 * The gateway prices a tool per call from its registration, not from the call arguments. That is why the merchant fixes the price at registration and the permit cap is compared against it.
 * Recovery of interrupted operations requires opening the same SQLite database. The operation journal lives in a temporary directory and can be lost when that directory is cleared.
-* The signing key is generated per run and lives only in memory, so receipts from an earlier run verify only against the `trust-keys.json` saved from that run.
+* A fresh private signing key lives in memory for each run. Keep each `<receipt_id>.json` with its `trust-keys-<receipt_id>.json` public key snapshot. Older runs need their original `trust-keys.json`. New runs leave that file untouched and cannot recover a lost snapshot.
 * SQLite is used from one event loop with one connection. That is right for a demo running in one process and wrong for a multi process server.
 * `GovernedToolRunner` stores operation records in memory in this demo. A real agent that must survive a crash should pass `JsonFileOperationKeyStore` or its own store.
 

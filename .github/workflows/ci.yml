@@ -22,3 +22,15 @@ jobs:
         run: pip install -r requirements.txt
       - name: Test
         run: pytest -q
+      - name: Verify the unpacked source archive and wheel in a fresh environment
+        run: |
+          python -m pip install build
+          python -m build
+          unpacked=$(mktemp -d)
+          tar -xzf dist/*.tar.gz -C "$unpacked" --strip-components=1
+          cd "$unpacked"
+          python -m venv .venv
+          .venv/bin/python -m pip install -r requirements.txt
+          .venv/bin/python -m pytest -q
+          .venv/bin/python -m pip install --no-deps --force-reinstall "$GITHUB_WORKSPACE"/dist/*.whl
+          .venv/bin/python -I -m demo --mock-paypal --mock-llm

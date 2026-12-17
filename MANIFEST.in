@@ -1,0 +1,6 @@
+include requirements.txt NOTICE .env.example Dockerfile docker-compose.yml
+include tests/__init__.py tests/conftest.py
+include vendor/*/pyproject.toml vendor/*/LICENSE vendor/*/README.md
+include vendor/b2a_sdk/CHANGELOG.md
+recursive-include vendor/b2a_sdk/src *.py py.typed
+recursive-include vendor/openai-agent-middleware/src *.py
