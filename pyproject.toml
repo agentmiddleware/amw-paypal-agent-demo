@@ -25,7 +25,7 @@ dependencies = [
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 
 [tool.setuptools]
-py-modules = ["agent", "demo", "fakes", "gateway", "paypal_client", "paypal_tool"]
+py-modules = ["agent", "demo", "fakes", "gateway", "paypal_client", "paypal_tool", "recovery"]
 packages = ["mini_gateway"]
 
 [tool.pytest.ini_options]

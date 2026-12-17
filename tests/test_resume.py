@@ -1,0 +1,218 @@
+"""Restart the CLI at both sides of the gateway's payment commit."""
+
+import asyncio
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+from contextlib import closing
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+import demo
+
+
+def no_dispatch(*args, **kwargs):
+    raise AssertionError("recovery cannot start a gateway or a provider")
+
+
+def read_db(root):
+    with closing(sqlite3.connect((root / "amw.db").as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        return [
+            dict(op)
+            for op in db.execute(
+                "SELECT o.*, p.spent, w.balance FROM operations o "
+                "JOIN permits p USING (permit_id) JOIN wallets w USING (wallet_id) ORDER BY o.rowid"
+            )
+        ]
+
+
+async def test_resume_reuses_public_snapshot_and_operation_identity(tmp_path, monkeypatch):
+    journal = tmp_path / "private journal"
+    args = demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(journal)])
+    summary = await demo.run(args)
+    assert summary["recovery_dir"] == str(journal)
+    if os.name == "posix":
+        assert journal.stat().st_mode & 0o077 == 0
+    assert json.loads((journal / "public-keys.json").read_text()) == json.loads(
+        Path(summary["keys_path"]).read_text()
+    )
+    assert len(list(journal.glob("*.runner.json"))) == 3
+    assert b"test-client-secret" not in (journal / "amw.db").read_bytes()
+    before = read_db(journal)
+    for op in before[:3]:
+        records = json.loads((journal / f"{op['wallet_id']}.runner.json").read_text())
+        (runner,) = records["operations"].values()
+        assert runner["permit_id"] == op["permit_id"]
+        assert runner["idempotency_key"] == op["idempotency_key"]
+        assert records["permits"][runner["permit_idempotency_key"]]["permit_id"] == op["permit_id"]
+
+    with pytest.raises(SystemExit, match="already exists"):
+        await demo.run(args)
+    monkeypatch.setattr(demo, "PayPalClient", no_dispatch)
+    monkeypatch.setattr(demo, "Gateway", no_dispatch)
+    monkeypatch.setattr(demo, "ScriptedLLM", no_dispatch)
+    monkeypatch.setenv("CHECKOUT_PRICE_USD", "invalid")
+    result = await demo.run(demo.parse_args(["--resume", str(journal)]))
+    assert [r["receipt_id"] for r in result["receipts"][:2]] == [
+        summary["happy_receipt_id"],
+        summary["retry_receipt_id"],
+    ]
+    assert [r["outcome"] for r in result["receipts"]] == [
+        "success",
+        "success",
+        "permit_budget_exceeded",
+        "permit_budget_exceeded",
+    ]
+    assert before == read_db(journal)
+
+
+# Exit without exception handling or cleanup. On the first path the provider
+# captured, but no gateway receipt or runner result could be written. On the
+# second path only the reply to the runner was lost.
+INTERRUPT = """
+import demo, os, socket, sys
+
+def offline(*args):
+    raise AssertionError("unexpected network")
+socket.socket.connect = offline
+where = sys.argv.pop(1)
+if where == "after_capture":
+    original = demo.FakePayPal._capture
+    def capture(fake, order_id):
+        original(fake, order_id)
+        assert len(fake.captures) == 1
+        os._exit(71)
+    demo.FakePayPal._capture = capture
+else:
+    original = demo.DemoMcpTransport.handle_async_request
+    async def reply(transport, request):
+        result = await original(transport, request)
+        if request.url.path == "/mcp/messages":
+            await result.aread()
+            assert result.json()["result"]["receipt"]["outcome"] == "success"
+            os._exit(71)
+        return result
+    demo.DemoMcpTransport.handle_async_request = reply
+demo.main()
+"""
+
+
+@pytest.mark.parametrize("where", ["after_capture", "after_commit"])
+async def test_crash_after_one_capture_never_starts_a_second_checkout(tmp_path, monkeypatch, where):
+    root = tmp_path / "demo"
+    journal = root / ".amw-run"
+    process = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-c", INTERRUPT, where, "--out", str(root), "--mock-paypal", "--mock-llm"],
+        cwd=Path(demo.__file__).parent,
+        env={k: os.environ[k] for k in ("PATH", "PYTHONPATH", "SYSTEMROOT") if k in os.environ},
+        capture_output=True,
+        check=False,
+        text=True,
+        timeout=30,
+    )
+    assert process.returncode == 71, process.stderr
+    (operation,) = read_db(journal)
+    assert Decimal(operation["spent"]) == 2500
+    assert Decimal(operation["balance"]) == 7500
+    assert operation["provider_operation_id"]
+    (runner_path,) = journal.glob("*.runner.json")
+    (runner,) = json.loads(runner_path.read_text())["operations"].values()
+    assert runner["idempotency_key"] == operation["idempotency_key"]
+    assert runner["receipt_id"] is None
+
+    with pytest.raises(SystemExit, match="already exists"):
+        await demo.run(demo.parse_args(["--out", str(root)]))
+    monkeypatch.setattr(demo, "PayPalClient", no_dispatch)
+    monkeypatch.setattr(demo, "Gateway", no_dispatch)
+    resume = demo.parse_args(["--resume", str(journal)])
+    if where == "after_capture":
+        assert operation["state"] == "in_flight"
+        with pytest.raises(SystemExit, match="Reconciliation required"):
+            await demo.run(resume)
+    else:
+        assert operation["state"] == "completed"
+        receipt = json.loads(operation["envelope"])["result"]["receipt"]
+        result = await demo.run(resume)
+        assert result["receipts"] == [
+            {
+                "receipt_id": receipt["receipt_id"],
+                "credits_charged": receipt["credits_charged"],
+                "outcome": "success",
+            }
+        ]
+    assert read_db(journal) == [operation]
+    assert list(root.rglob("*.db")) == [journal / "amw.db"]
+
+
+async def test_missing_damaged_or_untrusted_journal_fails_closed(tmp_path):
+    args = demo.parse_args(["--resume", str(tmp_path / "absent")])
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(args)
+    assert not args.resume.exists()
+    first = await demo.run(demo.parse_args(["--out", str(tmp_path)]))
+    second = await demo.run(demo.parse_args(["--out", str(tmp_path)]))
+    root = Path(first["recovery_dir"])
+    args = demo.parse_args(["--resume", str(root)])
+    assert (await demo.run(args))["receipts"][0]["receipt_id"] == first["happy_receipt_id"]
+    key_path = root / "public-keys.json"
+    key_path.write_bytes(Path(second["keys_path"]).read_bytes())
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(args)
+    key_path.unlink()
+    key_path.symlink_to(first["keys_path"])
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(args)
+
+
+@pytest.mark.parametrize("flag", ["--paypal-sandbox", "--openai", "--recovery-dir=new"])
+def test_resume_cannot_also_dispatch(flag):
+    with pytest.raises(SystemExit) as exc:
+        demo.parse_args(["--resume", "interrupted", flag])
+    assert exc.value.code == 2
+
+
+async def test_runner_identity_must_match_the_gateway(tmp_path):
+    summary = await demo.run(demo.parse_args(["--out", str(tmp_path)]))
+    root = Path(summary["recovery_dir"])
+    (path, *_) = root.glob("*.runner.json")
+    data = json.loads(path.read_text())
+    (record,) = data["operations"].values()
+    record["receipt_id"] = "different"
+    path.write_text(json.dumps(data))
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(demo.parse_args(["--resume", str(root)]))
+
+
+async def test_uncertain_sandbox_order_stays_held_on_resume_and_fresh_run(tmp_path, monkeypatch, fake_paypal):
+    fake_paypal.drop_capture_responses = 2
+    constructor = demo.PayPalClient
+
+    async def unavailable(*args):
+        raise RuntimeError("lookup unavailable")
+
+    def sandbox_client(*, sandbox):
+        return constructor(sandbox=sandbox, transport=fake_paypal.transport())
+
+    monkeypatch.setattr(constructor, "get_order", unavailable)
+    monkeypatch.setattr(demo, "PayPalClient", sandbox_client)
+    args = demo.parse_args(["--paypal-sandbox", "--out", str(tmp_path)])
+    with pytest.raises(SystemExit, match="Checkout outcome unknown"):
+        await demo.run(args)
+    journal = tmp_path / ".amw-run"
+    (op,) = read_db(journal)
+    assert op["state"] == "delivery_uncertain"
+    assert Decimal(op["spent"]) == 2500 and Decimal(op["balance"]) == 7500
+    writes = fake_paypal.writes
+    with pytest.raises(SystemExit, match="already exists"):
+        await demo.run(args)
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(demo.parse_args(["--resume", str(journal)]))
+    assert fake_paypal.writes == writes
+    assert len(fake_paypal.captures) == 1
+    assert read_db(journal) == [op]

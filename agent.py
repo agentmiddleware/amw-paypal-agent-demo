@@ -25,7 +25,12 @@ from b2a_sdk.errors import (
     TransportError,
 )
 from b2a_sdk.models import Receipt
-from openai_b2a import B2AClient, GovernedToolRunner, normalize_tool_call
+from openai_b2a import (
+    B2AClient,
+    GovernedToolRunner,
+    OperationKeyStore,
+    normalize_tool_call,
+)
 from openai_b2a.runner import operation_key_for
 
 from paypal_tool import TOOL_DESCRIPTION, TOOL_NAME, usd_to_credits
@@ -70,12 +75,14 @@ async def run_checkout_agent(
     request: str,
     model: str | None = None,
     max_attempts: int = 3,
+    key_store: OperationKeyStore | None = None,
 ) -> CheckoutOutcome:
     runner = GovernedToolRunner(
         trust,
         wallet_id=wallet_id,
         run_id=run_id,
         permit_budget=usd_to_credits(cap_usd),
+        key_store=key_store,
     )
     tools = [runner.register_tool(TOOL_NAME, description=TOOL_DESCRIPTION, parameters=TOOL_PARAMETERS)]
     completion = await llm.chat.completions.create(
