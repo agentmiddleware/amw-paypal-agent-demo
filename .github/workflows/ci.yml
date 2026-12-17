@@ -11,18 +11,43 @@ jobs:
   test:
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
+        sdk: [vendored, canonical]
         python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install
-        run: pip install -r requirements.txt
+      - name: Install the vendored clients
+        if: matrix.sdk == 'vendored'
+        run: python -m pip install -r requirements.txt
+      - name: Check out the canonical SDK and OpenAI adapter
+        if: matrix.sdk == 'canonical'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: agentmiddleware/agent-middleware
+          ref: 164e67c155ae972fb3a45af908e0058b3cf907cd
+          path: .amw-source
+          persist-credentials: false
+          sparse-checkout: |
+            sdk/python
+            integrations/openai-agent-middleware
+      - name: Install only the canonical client pair for this test environment
+        if: matrix.sdk == 'canonical'
+        run: |
+          # Installing the demo project would pull b2a-sdk over amw-sdk's
+          # compatibility package. Exercise the demo from source instead.
+          python -m pip install './.amw-source/sdk/python[verify]' \
+            ./.amw-source/integrations/openai-agent-middleware \
+            'starlette>=0.40' 'openai>=1.40' 'pytest>=8' 'pytest-asyncio>=0.24'
+          python -m pip check
+          python -c "from importlib.metadata import version; assert version('amw-sdk') == '0.6.0'"
       - name: Test
-        run: pytest -q
+        run: python -m pytest -q
       - name: Verify the unpacked source archive and wheel in a fresh environment
+        if: matrix.sdk == 'vendored'
         run: |
           python -m pip install build
           python -m build

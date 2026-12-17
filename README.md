@@ -73,7 +73,7 @@ python3 -m venv .venv
 
 `requirements.txt` installs the two vendored SDKs from `vendor/` and this project, all editable, plus their PyPI dependencies. With `uv` it is `uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt`.
 
-Source archives include both vendored SDK sources and their licenses. Unpack the archive and run the same installation command from its root. The demo wheel alone requires the SDKs to be installed separately. CI runs the offline tests in a clean environment from the archive, then exercises the installed wheel.
+Source archives include both vendored SDK sources and their licenses. Unpack the archive and run the same installation command from its root. The demo wheel alone requires the SDKs to be installed separately. CI runs the offline tests in a clean environment from the archive, then exercises the installed wheel. A separate CI job runs the same source tests against a pinned checkout of the canonical AMW SDK and OpenAI adapter, including checks on the actual MCP metadata received by the gateway.
 
 ## Run
 
