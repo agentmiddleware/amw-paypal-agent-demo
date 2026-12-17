@@ -48,7 +48,7 @@ def test_wrong_origin_refused_before_oauth(monkeypatch, url):
 @pytest.mark.parametrize("url", [None, "https://api-m.sandbox.paypal.com/"])
 async def test_sandbox_host_accepted(url):
     client = PayPalClient(base_url=url)
-    assert "api-m.sandbox.paypal.com" in repr(client)
+    assert client._http.base_url == httpx.URL(url or "https://api-m.sandbox.paypal.com")
     await client.aclose()
 
 
