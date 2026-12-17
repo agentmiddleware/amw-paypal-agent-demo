@@ -216,3 +216,94 @@ async def test_uncertain_sandbox_order_stays_held_on_resume_and_fresh_run(tmp_pa
     assert fake_paypal.writes == writes
     assert len(fake_paypal.captures) == 1
     assert read_db(journal) == [op]
+
+
+@pytest.mark.parametrize("change", [
+    "call_id", "operation_key", "tool", "permit_subject", "permit_budget", "extra_permit",
+    "receipt_copy", "envelope_outcome", "capture_status", "capture_text", "provider_id",
+    "amount", "permit_row", "permit_spend", "wallet_balance", "missing_charge",
+    "orphan_charge", "missing_replay", "permit_snapshot", "both_receipt_copies",
+])
+async def test_resume_rejects_inconsistent_evidence_even_with_valid_signatures(tmp_path, change):
+    root = tmp_path / "journal"
+    await demo.run(demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)]))
+    op = read_db(root)[0]
+    runner = root / f"{op['wallet_id']}.runner.json"
+    data = json.loads(runner.read_text())
+    (record,) = data["operations"].values()
+    (permit,) = data["permits"].values()
+    result = json.loads(op["envelope"])["result"]
+    if change == "call_id":
+        record["tool_call_id"] = "other"
+    elif change == "operation_key":
+        data["operations"] = {"other": record}
+    elif change == "tool":
+        record["tool_name"] = "other"
+    elif change == "permit_subject":
+        permit["request_payload"]["subject_wallet_id"] = "other"
+    elif change == "permit_budget":
+        permit["request_payload"]["max_credits"] = "9999"
+    elif change == "extra_permit":
+        data["permits"]["extra"] = permit
+    elif change == "envelope_outcome":
+        result["receipt"]["outcome"] = "delivery_uncertain"
+    elif change == "capture_status":
+        result["structuredContent"]["capture_status"] = "PENDING"
+    elif change == "capture_text":
+        result["structuredContent"]["capture_id"] = "OTHER"
+        result["content"][0]["text"] = json.dumps(result["structuredContent"], sort_keys=True)
+    runner.write_text(json.dumps(data))
+    with closing(sqlite3.connect(root / "amw.db")) as db, db:
+        wallet = (op["wallet_id"],)
+        if change == "receipt_copy":
+            db.execute("UPDATE receipts SET receipt='{}' WHERE wallet_id=?", wallet)
+        elif change == "permit_snapshot":
+            db.execute(
+                "UPDATE permits SET body=json_set(body, '$.max_credits', '9999') WHERE issuer_wallet_id=?",
+                wallet,
+            )
+        elif change == "both_receipt_copies":
+            result["receipt"]["credits_charged"] = "0"
+            envelope = dict(json.loads(op["envelope"]), result=result)
+            db.execute("UPDATE operations SET envelope=? WHERE wallet_id=?", (json.dumps(envelope), *wallet))
+            db.execute("UPDATE receipts SET receipt=? WHERE wallet_id=?", (json.dumps(result["receipt"]), *wallet))
+        elif change == "provider_id":
+            db.execute("UPDATE operations SET provider_operation_id=NULL WHERE wallet_id=?", wallet)
+        elif change == "amount":
+            db.execute("UPDATE operations SET credits='0' WHERE wallet_id=?", wallet)
+        elif change == "permit_row":
+            db.execute("DELETE FROM permits WHERE issuer_wallet_id=?", wallet)
+        elif change == "permit_spend":
+            db.execute("UPDATE permits SET spent='0' WHERE issuer_wallet_id=?", wallet)
+        elif change == "wallet_balance":
+            db.execute("UPDATE wallets SET balance='10000' WHERE wallet_id=?", wallet)
+        elif change == "missing_charge":
+            db.execute("DELETE FROM ledger WHERE action='charge' AND wallet_id=?", wallet)
+        elif change == "orphan_charge":
+            # A partial backup can lose an entire operation and its runner.
+            runner.unlink()
+            db.execute("DELETE FROM operations WHERE wallet_id=?", wallet)
+            db.execute("DELETE FROM receipts WHERE wallet_id=?", wallet)
+            db.execute("DELETE FROM permits WHERE issuer_wallet_id=?", wallet)
+        elif change == "missing_replay":
+            db.execute("DELETE FROM operations WHERE idempotency_key='demo-denial-retry'")
+        elif change in ("envelope_outcome", "capture_status", "capture_text"):
+            envelope = dict(json.loads(op["envelope"]), result=result)
+            db.execute("UPDATE operations SET envelope=? WHERE wallet_id=?", (json.dumps(envelope), *wallet))
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(demo.parse_args(["--resume", str(root)]))
+
+
+async def test_resume_requires_a_matching_refund_for_a_definite_decline(tmp_path, monkeypatch, fake_paypal):
+    fake_paypal.fail_captures_with = "INSTRUMENT_DECLINED"
+    monkeypatch.setattr(demo, "FakePayPal", lambda: fake_paypal)
+    root = tmp_path / "journal"
+    with pytest.raises(SystemExit, match="happy path did not capture"):
+        await demo.run(demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)]))
+    args = demo.parse_args(["--resume", str(root)])
+    (receipt,) = (await demo.run(args))["receipts"]
+    assert receipt["outcome"] == "tool_error" and Decimal(receipt["credits_charged"]) == 0
+    with closing(sqlite3.connect(root / "amw.db")) as db, db:
+        db.execute("DELETE FROM ledger WHERE action='refund'")
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(args)
