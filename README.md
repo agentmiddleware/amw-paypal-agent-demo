@@ -54,9 +54,9 @@ The first commit in this repository is dated Oct 14, 2026, so there is no Oct 1 
   1. Resolves the idempotency key from MCP `_meta`, the header, or `mcpContext`, and rejects disagreement. For a finished key, a retry with the same key returns the original receipt instead of dispatching again. A key whose first attempt is still running gets `idempotency_in_progress`. A key whose first attempt was cut off, or was left in flight by a process that died, gets `delivery_uncertain` with a signed receipt saying so, and the charge is held for a human to look at.
   2. Checks the permit: right wallet, not expired, tool and scope allowed, and the price fits in what is left of `max_credits`. A policy denial is signed and stored under the key before any charge or dispatch. A retry replays that same denial receipt.
   3. Debits the wallet and marks the key in flight, in the same SQLite transaction as the checks.
-  4. Runs the tool. If it raises, the charge and the permit budget are refunded. Either way a signed receipt is stored under the key.
-* `paypal_client.py` does sandbox OAuth, `POST /v2/checkout/orders` and `POST /v2/checkout/orders/{id}/capture`. Every write sends `PayPal-Request-Id`, a SHA256 hash of the idempotency key (with the operation name mixed in, so create and capture never share an id). Credentials come only from `PAYPAL_CLIENT_ID` and `PAYPAL_CLIENT_SECRET` and are never logged.
-* `paypal_tool.py` registers `paypal_checkout` on the gateway with `ToolRegistry.register_local`, using the b2a_sdk `@mcp_tool` metadata. The merchant sets the price at registration. One credit is one US cent, so the gateway charges and caps the real order amount. The gateway also fills in the tool's `amw_idempotency_key` argument from the call's own key, so a caller can not pick a different one.
+  4. Runs the tool. A definite failure restores the wallet and permit budget. An uncertain payment holds both until reconciliation. Each outcome gets a signed receipt stored under the key.
+* `paypal_client.py` does sandbox OAuth, `POST /v2/checkout/orders` and `POST /v2/checkout/orders/{id}/capture`. Every write sends a stable `PayPal-Request-Id`. The ID combines the scoped operation described below with the write step, so order creation and capture use separate IDs. Credentials come only from `PAYPAL_CLIENT_ID` and `PAYPAL_CLIENT_SECRET` and are never logged.
+* `paypal_tool.py` registers `paypal_checkout` on the gateway with `ToolRegistry.register_local`, using the b2a_sdk `@mcp_tool` metadata. The merchant sets the price at registration. One credit is one US cent, so the gateway charges and caps the real order amount. The gateway injects the provider operation ID into the tool's `amw_idempotency_key` argument. Caller input cannot override it.
 * `agent.py` is the LLM agent. It uses AMW's MIT OpenAI wrapper (`GovernedToolRunner`), which creates the permit with `max_credits` equal to the user's limit and derives the idempotency key from the model's `tool_call.id`. The model only chooses the item description; it can not set the price or the key.
 * `gateway.py` starts the mini gateway on SQLite, generates a fresh admin key and signing key for each run, and creates wallets through the gateway's HTTP routes.
 * `fakes.py` holds the offline PayPal stand in, a scripted LLM, and the transport that loses a response.
@@ -116,10 +116,24 @@ docker compose --profile tests run --rm tests
 3. Under Sandbox accounts you get a business account (the merchant, which receives the money) and a personal account (a buyer). Check the business account balance there after a run.
 4. A server side agent has no buyer to click Approve. To let the order be captured with no approval step, put a sandbox test card from the developer dashboard card generator into `PAYPAL_SANDBOX_CARD_NUMBER` and `PAYPAL_SANDBOX_CARD_EXPIRY` (format `YYYY-MM`). Without it, PayPal refuses the capture with `ORDER_NOT_APPROVED`. This card path has not been run against the live sandbox from this repository yet.
 
+## Payment outcomes and recovery
+
+The HTTP client accepts only `https://api-m.sandbox.paypal.com` with an optional trailing slash. A test-only `https://paypal.invalid` origin requires an in-process mock transport. No live payment origin is supported.
+
+The gateway reserves the wallet debit, permit spend and provider operation ID in one SQLite transaction. The ID binds the sandbox app, wallet, tool, input, local key, permit and price. Separate wallets may use the same local key. Replaying an admitted operation with the same wallet, permit, key and inputs returns the stored result. Changing the permit or inputs under the same wallet key is a conflict.
+
+* **Success** requires the expected order, a single completed capture with an ID, and the agreed amount and currency. A card payment completed during order creation skips the extra capture step.
+* **Definite decline** restores credits and permit spend once. The signed tool error replays under the same key.
+* **Unknown delivery** can occur after a lost reply, a pending capture, or inconsistent evidence. After an ambiguous capture write the client tries to read the order. If the result remains uncertain, the gateway signs `delivery_uncertain` and keeps both reservations. The demo stops and prints the journal location.
+
+If delivery is uncertain, keep the database private and record the receipt ID. Check the sandbox merchant's order and capture history against the order reference in the stored error data, when present. Confirm the amount, currency and final capture status. If no reference exists or the evidence conflicts, leave the hold in place for manual reconciliation. The demo does not automate settlement. **Do not rerun the CLI to recover a payment.** Each invocation creates a fresh database and wallets.
+
+Before upgrading an existing database, stop its sole writer, save a backup and reconcile unresolved legacy transactions. Opening the file adds a nullable `operations.provider_operation_id` column. Old rows retain their original keys and stored outcomes. Startup marks interrupted rows as uncertain without sending another PayPal request.
+
 ## Limits worth knowing
 
 * The gateway prices a tool per call from its registration, not from the call arguments. That is why the merchant fixes the price at registration and the permit cap is compared against it.
-* The gateway charges before the tool body runs and refunds if the tool raises. If the process dies after PayPal captures but before the receipt is stored, the next start marks that key `delivery_uncertain` and keeps the charge; a human settles it. The PayPal client reuses `PayPal-Request-Id` if the tool body runs again under that key.
+* Recovery of interrupted operations requires opening the same SQLite database. The operation journal lives in a temporary directory and can be lost when that directory is cleared.
 * The signing key is generated per run and lives only in memory, so receipts from an earlier run verify only against the `trust-keys.json` saved from that run.
 * SQLite is used from one event loop with one connection. That is right for a demo running in one process and wrong for a multi process server.
 * `GovernedToolRunner` stores operation records in memory in this demo. A real agent that must survive a crash should pass `JsonFileOperationKeyStore` or its own store.

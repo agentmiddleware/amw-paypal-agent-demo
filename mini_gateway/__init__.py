@@ -24,9 +24,9 @@ from .app import build_app
 from .governance import Governor
 from .signing import Signer
 from .store import Store
-from .tools import LocalTool, ToolRegistry
+from .tools import DeliveryUncertain, LocalTool, ToolRegistry
 
-__all__ = ["LocalTool", "MiniGateway", "Signer", "ToolRegistry"]
+__all__ = ["DeliveryUncertain", "LocalTool", "MiniGateway", "Signer", "ToolRegistry"]
 
 DEFAULT_ISSUER = "amw-paypal-agent-demo/mini_gateway"
 
@@ -63,10 +63,19 @@ class MiniGateway:
 
     def start(self) -> int:
         """Open storage. Returns how many stale in-flight calls were marked uncertain."""
-        if self.store is None:
-            self.store = Store(self.db_path)
-            self.governor = Governor(self.store, self.registry, self.signer)
-        return self.governor.recover()
+        if self.store is not None:
+            # A live worker may be waiting for a provider response.
+            return 0
+        store = Store(self.db_path)
+        governor = Governor(store, self.registry, self.signer)
+        try:
+            recovered = governor.recover()
+        except BaseException:
+            store.close()
+            raise
+        self.store = store
+        self.governor = governor
+        return recovered
 
     def stop(self) -> None:
         if self.store is not None:

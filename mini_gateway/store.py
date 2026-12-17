@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS operations (
     state TEXT NOT NULL,
     envelope TEXT,
     created_at TEXT NOT NULL,
+    provider_operation_id TEXT,
     PRIMARY KEY (wallet_id, idempotency_key)
 );
 CREATE TABLE IF NOT EXISTS receipts (
@@ -99,6 +100,10 @@ class Store:
         self._conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(SCHEMA)
+        # Old rows remain unscoped. Replay or reconcile them without issuing
+        # new provider requests under the new derivation.
+        if not any(r["name"] == "provider_operation_id" for r in self._conn.execute("PRAGMA table_info(operations)")):
+            self._conn.execute("ALTER TABLE operations ADD COLUMN provider_operation_id TEXT")
         self._depth = 0
 
     def close(self) -> None:
