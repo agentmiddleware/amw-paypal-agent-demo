@@ -128,7 +128,7 @@ The gateway reserves the wallet debit, permit spend and provider operation ID in
 
 * **Success** requires the expected order, a single completed capture with an ID, and the agreed amount and currency. A card payment completed during order creation skips the extra capture step.
 * **Definite decline** restores credits and permit spend once. The signed tool error replays under the same key.
-* **Unknown delivery** can occur after a lost reply, a pending capture, or inconsistent evidence. After an ambiguous capture write the client tries to read the order. If the result remains uncertain, the gateway signs `delivery_uncertain` and keeps both reservations. The demo stops and prints the journal location.
+* **Unknown delivery** can occur after a lost reply, a pending capture, or inconsistent evidence. If a card order can capture during creation and its first reply is lost, an inconclusive retry keeps the reservation. The client never sends a follow-up capture on that evidence. After an ambiguous write to the capture endpoint the client tries to read the order. If the result remains uncertain, the gateway signs `delivery_uncertain` and keeps both reservations. The demo stops and prints the journal location.
 
 ### Resume an interrupted run
 
