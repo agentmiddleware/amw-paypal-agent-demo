@@ -109,9 +109,20 @@ async def test_cross_wallet_call_is_refused_before_paypal(live_gateway, fake_pay
     assert await _tool_debits(live_gateway, attacker) == 0
 
 
-async def test_capture_with_lost_responses_is_looked_up_not_refunded(live_gateway, fake_paypal):
-    # A completed capture in the lookup proves success after both responses are lost.
-    fake_paypal.drop_capture_responses = 2
+@pytest.mark.parametrize("unrecognized_response", [False, True])
+async def test_ambiguous_capture_can_be_resolved_by_lookup(
+    live_gateway, fake_paypal, monkeypatch, unrecognized_response
+):
+    if unrecognized_response:
+        capture = fake_paypal._capture
+
+        def capture_with_unrecognized_response(order_id):
+            capture(order_id)
+            return 422, {"name": "UNPROCESSABLE_ENTITY", "details": [{"issue": "UNKNOWN_ISSUE"}]}
+
+        monkeypatch.setattr(fake_paypal, "_capture", capture_with_unrecognized_response)
+    else:
+        fake_paypal.drop_capture_responses = 2
     creds, outcome = await _checkout(live_gateway, agent_id="ambiguous", cap=PRICE)
 
     assert outcome.status == "captured"
@@ -208,7 +219,8 @@ async def test_receipt_verifies_offline_and_edits_are_rejected(live_gateway):
 @pytest.mark.parametrize(
     "failure",
     ["lookup_timeout", "lookup_http", "invalid_json", "invalid_shape", "missing_capture_id",
-     "wrong_order", "nonfinal_order", "pending_capture", "capture_http", "create_timeout",
+     "wrong_order", "nonfinal_order", "pending_capture", "capture_http", "capture_malformed_4xx",
+     "capture_unknown_issue", "capture_mixed_issues", "capture_retry_rejection", "create_timeout",
      "oauth_refresh_overflow", "unexpected_lookup_error"],
 )
 async def test_uncertain_checkout_holds_charge_and_replays_after_restart(
@@ -234,17 +246,31 @@ async def test_uncertain_checkout_holds_charge_and_replays_after_restart(
             if not fake_paypal.captures:
                 fake_paypal._capture(order["id"])
             raise httpx.ReadTimeout("create captured, response lost", request=request)
-        if failure == "capture_http" and path.endswith("/capture"):
+        if failure == "capture_retry_rejection" and path.endswith("/capture") and fake_paypal.captures:
+            return httpx.Response(422, json={
+                "name": "UNPROCESSABLE_ENTITY", "details": [{"issue": "ORDER_NOT_APPROVED"}],
+            })
+        if path.endswith("/capture") and failure in (
+            "capture_http", "capture_malformed_4xx", "capture_unknown_issue", "capture_mixed_issues",
+        ):
             fake_paypal.drop_capture_responses = 0
             fake_paypal._handle(request)
-            return httpx.Response(503)
+            if failure == "capture_http":
+                return httpx.Response(503)
+            if failure == "capture_malformed_4xx":
+                return httpx.Response(400, text="{")
+            details = [{"issue": "UNKNOWN_ISSUE"}]
+            if failure == "capture_mixed_issues":
+                details.insert(0, {"issue": "ORDER_NOT_APPROVED"})
+            return httpx.Response(422, json={"name": "UNPROCESSABLE_ENTITY", "details": details})
         if request.method != "GET":
             return fake_paypal._handle(request)
         if failure == "unexpected_lookup_error":
             raise RuntimeError("unexpected lookup failure")
         if failure == "lookup_timeout":
             raise httpx.ReadTimeout("lookup timed out", request=request)
-        if failure in ("lookup_http", "capture_http"):
+        if failure in ("lookup_http", "capture_http", "capture_malformed_4xx",
+                       "capture_unknown_issue", "capture_mixed_issues", "capture_retry_rejection"):
             return httpx.Response(404)
         if failure == "invalid_json":
             return httpx.Response(200, text="{")

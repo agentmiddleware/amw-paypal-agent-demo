@@ -126,7 +126,9 @@ class PayPalClient:
         self._token_expires_at = expires_at
         return token
 
-    async def _post(self, path: str, *, request_id: str, json: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self, path: str, *, request_id: str, json: dict[str, Any], is_capture: bool = False
+    ) -> dict[str, Any]:
         token = await self._access_token()
         headers = {
             "Authorization": f"Bearer {token}",
@@ -143,14 +145,9 @@ class PayPalClient:
                 # Same PayPal-Request-Id on the retry, so PayPal replays.
                 if attempt == self._max_attempts:
                     raise PayPalWriteUncertain("PayPal write response unavailable") from None
-        try:
-            return self._check(path, response)
-        except PayPalError as exc:
-            if response_lost or exc.status_code is None or response.status_code in (408, 409, 429) or not (
-                400 <= response.status_code < 500
-            ):
-                raise PayPalWriteUncertain("PayPal write outcome unavailable") from None
-            raise
+        return self._check(
+            path, response, is_write=True, allow_unapproved_rejection=is_capture and not response_lost
+        )
 
     async def get_order(self, order_id: str) -> dict[str, Any]:
         token = await self._access_token()
@@ -159,7 +156,13 @@ class PayPalClient:
         return self._check(path, response)
 
     @staticmethod
-    def _check(path: str, response: httpx.Response) -> dict[str, Any]:
+    def _check(
+        path: str,
+        response: httpx.Response,
+        *,
+        is_write: bool = False,
+        allow_unapproved_rejection: bool = False,
+    ) -> dict[str, Any]:
         try:
             body = response.json()
         except (ValueError, RecursionError):
@@ -172,11 +175,23 @@ class PayPalClient:
                 for detail in details
             ):
                 raise PayPalWriteUncertain("PayPal reports the order was already captured")
+            # A first capture explicitly rejected for lack of approval is safe to refund.
+            if is_write and not (
+                allow_unapproved_rejection
+                and response.status_code == 422
+                and name == "UNPROCESSABLE_ENTITY"
+                and isinstance(details, list)
+                and len(details) == 1
+                and isinstance(details[0], dict)
+                and details[0].get("issue") == "ORDER_NOT_APPROVED"
+            ):
+                raise PayPalWriteUncertain("PayPal write outcome unavailable")
             raise PayPalError(
                 f"PayPal {path} failed: {name or 'error'}", status_code=response.status_code
             )
         if not isinstance(body, dict):
-            raise PayPalError("Malformed PayPal order response")
+            error = PayPalWriteUncertain if is_write else PayPalError
+            raise error("Malformed PayPal order response")
         return body
 
     async def create_order(
@@ -239,6 +254,7 @@ class PayPalClient:
             f"/v2/checkout/orders/{order_id}/capture",
             request_id=paypal_request_id(amw_idempotency_key, "capture", wallet_id=wallet_id),
             json={},
+            is_capture=True,
         )
         capture_id = first_capture_id(result)
         if capture_id:
