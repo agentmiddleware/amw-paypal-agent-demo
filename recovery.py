@@ -22,12 +22,39 @@ from b2a_sdk.receipt_verifier import (
     verify_bundle,
     verify_ed25519,
 )
+from openai_b2a import JsonFileOperationKeyStore, OperationRecord, PermitRecord
 from openai_b2a.runner import operation_key_for
 
 from mini_gateway.governance import DENIED, parse_time
 from mini_gateway.signing import canonical_json, sha256_hex
 from mini_gateway.store import COMPLETED
 from paypal_tool import TOOL_NAME
+
+
+def _sync_directory(path: Path) -> None:
+    if os.name != "posix":
+        return
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+class JournalKeyStore(JsonFileOperationKeyStore):
+    """Persist the directory entry after each atomic runner file replacement."""
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(path)
+        self._directory = path.parent
+
+    def put_operation(self, record: OperationRecord) -> None:
+        super().put_operation(record)
+        _sync_directory(self._directory)
+
+    def put_permit(self, record: PermitRecord) -> None:
+        super().put_permit(record)
+        _sync_directory(self._directory)
 
 
 def new_journal(directory: Path, public_keys: dict) -> None:
@@ -51,13 +78,8 @@ def new_journal(directory: Path, public_keys: dict) -> None:
         json.dump(public_keys, snapshot)
         snapshot.flush()
         os.fsync(snapshot.fileno())
-    if os.name == "posix":
-        for path in directories:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            try:
-                os.fsync(fd)
-            finally:
-                os.close(fd)
+    for path in directories:
+        _sync_directory(path)
 
 
 def _regular_file(file: Path) -> None:

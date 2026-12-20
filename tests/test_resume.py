@@ -338,6 +338,44 @@ async def test_reservation_is_durable_before_gateway_start(tmp_path, monkeypatch
         assert synced == [root / "public-keys.json", root, root.parent, root.parent.parent, tmp_path]
 
 
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory fsync")
+@pytest.mark.parametrize("stage", ["operation", "permit_request", "permit", "authorized", "receipt"])
+async def test_runner_sync_failure_preserves_reservation(tmp_path, monkeypatch, fake_paypal, stage):
+    root = tmp_path / "journal"
+    args = demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)])
+    real_sync = os.fsync
+
+    def fail_at_stage(fd):
+        if os.path.samestat(root.stat(), os.fstat(fd)) and (file := next(root.glob("*.runner.json"), None)):
+            data = json.loads(file.read_text())
+            operation = next(iter(data["operations"].values()))
+            permit = next(iter(data["permits"].values()), None)
+            if operation["receipt_id"]:
+                current = "receipt"
+            elif operation["permit_id"]:
+                current = "authorized"
+            elif permit and permit["permit_id"]:
+                current = "permit"
+            else:
+                current = "permit_request" if permit else "operation"
+            if current == stage:
+                raise OSError("runner record not durable")
+        real_sync(fd)
+
+    monkeypatch.setattr(demo, "FakePayPal", lambda: fake_paypal)
+    monkeypatch.setattr(os, "fsync", fail_at_stage)
+    with pytest.raises(OSError, match="runner record not durable"):
+        await demo.run(args)
+    with pytest.raises(SystemExit, match="already exists"):
+        await demo.run(args)
+    if stage == "receipt":
+        recovered = await demo.run(demo.parse_args(["--resume", str(root)]))
+        assert [r["outcome"] for r in recovered["receipts"]] == ["success"]
+        assert len(fake_paypal.captures) == 1
+    else:
+        assert fake_paypal.writes == 0
+
+
 @pytest.mark.parametrize("field", ["max_credits", "expires_at", "scopes", "allowed_tools", "subject_key_id"])
 async def test_rehashed_runner_payload_must_match_signed_permit(tmp_path, field):
     from mini_gateway.signing import sha256_hex

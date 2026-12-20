@@ -29,14 +29,14 @@ import httpx
 from b2a_sdk.errors import PermitDeniedError
 from b2a_sdk.models import PermitRequest
 from b2a_sdk.receipt_verifier import key_set_from_document, verify_bundle
-from openai_b2a import B2AClient, JsonFileOperationKeyStore
+from openai_b2a import B2AClient
 
 from agent import CheckoutOutcome, model_from_env, run_checkout_agent
 from fakes import FakePayPal, LostResponseTransport, ScriptedLLM
 from gateway import Gateway
 from paypal_client import PayPalClient, PayPalError
 from paypal_tool import TOOL_NAME, register_checkout_tool, usd_to_credits
-from recovery import new_journal, resume
+from recovery import JournalKeyStore, new_journal, resume
 
 WIDTH = 64
 MCP_KEY = "io.agentmiddleware/idempotency_key"
@@ -88,7 +88,7 @@ class Demo:
                 run_id=f"{agent_id}-run",
                 cap_usd=cap,
                 request=REQUEST.format(cap=cap),
-                key_store=JsonFileOperationKeyStore(self.journal / f"{creds.wallet_id}.runner.json"),
+                key_store=JournalKeyStore(self.journal / f"{creds.wallet_id}.runner.json"),
             )
         if outcome.status == "delivery_uncertain":
             show(outcome)
