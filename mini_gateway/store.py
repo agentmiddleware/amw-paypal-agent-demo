@@ -99,6 +99,9 @@ class Store:
     def __init__(self, path: str | Path) -> None:
         self._conn = sqlite3.connect(str(path), isolation_level=None, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        # In DELETE mode, commit removes the rollback journal. Sync that
+        # directory entry before a reserved checkout can reach the provider.
+        self._conn.execute("PRAGMA synchronous=EXTRA")
         self._conn.executescript(SCHEMA)
         # Old rows remain unscoped. Replay or reconcile them without issuing
         # new provider requests under the new derivation.

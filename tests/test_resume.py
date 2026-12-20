@@ -31,6 +31,15 @@ def read_db(root):
         ]
 
 
+def test_file_store_syncs_rollback_journal_removal(tmp_path):
+    from mini_gateway.store import Store
+
+    # Each new writer must set this connection-local pragma before checkout.
+    for _ in range(2):
+        with closing(Store(tmp_path / "amw.db")) as store:
+            assert store._conn.execute("PRAGMA synchronous").fetchone()[0] == 3  # EXTRA
+
+
 async def test_resume_reuses_public_snapshot_and_operation_identity(tmp_path, monkeypatch):
     journal = tmp_path / "private journal"
     args = demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(journal)])
