@@ -20,7 +20,7 @@ import argparse
 import asyncio
 import json
 import os
-import tempfile
+from contextlib import AsyncExitStack
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -36,6 +36,7 @@ from fakes import FakePayPal, LostResponseTransport, ScriptedLLM
 from gateway import Gateway
 from paypal_client import PayPalClient, PayPalError
 from paypal_tool import TOOL_NAME, register_checkout_tool, usd_to_credits
+from recovery import JournalKeyStore, new_journal, resume
 
 WIDTH = 64
 MCP_KEY = "io.agentmiddleware/idempotency_key"
@@ -59,7 +60,8 @@ def require(condition: bool, message: str) -> None:
 
 
 class Demo:
-    def __init__(self, gateway: Gateway, paypal: PayPalClient, fake: FakePayPal | None, llm) -> None:
+    def __init__(self, gateway: Gateway, paypal: PayPalClient, fake: FakePayPal | None, llm, journal: Path) -> None:
+        self.journal = journal
         self.gw = gateway
         self.paypal = paypal
         self.fake = fake
@@ -86,6 +88,7 @@ class Demo:
                 run_id=f"{agent_id}-run",
                 cap_usd=cap,
                 request=REQUEST.format(cap=cap),
+                key_store=JournalKeyStore(self.journal / f"{creds.wallet_id}.runner.json"),
             )
         if outcome.status == "delivery_uncertain":
             show(outcome)
@@ -167,41 +170,60 @@ class MetaRecordingTransport(httpx.AsyncBaseTransport):
 
 
 async def run(args: argparse.Namespace) -> dict:
+    if getattr(args, "resume", None) is not None:
+        result = resume(args.resume)
+        say("Stored receipts only. No new checkout was sent.")
+        for receipt in result["receipts"]:
+            say(f"  {receipt['receipt_id']}  {receipt['outcome']}  credits={receipt['credits_charged']}")
+        return result
+
     price = Decimal(os.environ.get("CHECKOUT_PRICE_USD", "25.00"))
     out_dir = Path(args.out)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     live_paypal = getattr(args, "paypal_sandbox", False)
     live_llm = getattr(args, "openai", False)
+    if live_paypal and os.name != "posix":
+        raise SystemExit("Sandbox payments require POSIX journal directory synchronization.")
     if live_llm and not os.environ.get("OPENAI_API_KEY", "").strip():
         raise SystemExit("--openai requires OPENAI_API_KEY")
     fake = None
-    if live_paypal:
-        try:
-            paypal = PayPalClient(sandbox=True)
-        except PayPalError as exc:
-            raise SystemExit(str(exc)) from exc
-    else:
-        fake = FakePayPal()
-        paypal = PayPalClient(base_url="https://paypal.invalid", transport=fake.transport())
-    if live_llm:
-        from openai import AsyncOpenAI
+    async with AsyncExitStack() as resources:
+        if live_paypal:
+            try:
+                paypal = PayPalClient(sandbox=True)
+            except PayPalError as exc:
+                raise SystemExit(str(exc)) from exc
+        else:
+            fake = FakePayPal()
+            paypal = PayPalClient(base_url="https://paypal.invalid", transport=fake.transport())
+        resources.push_async_callback(paypal.aclose)
+        recovery_dir = getattr(args, "recovery_dir", None)
+        journal = recovery_dir or out_dir / ".amw-run"
+        gw = Gateway(journal / "amw.db")
+        new_journal(journal, gw._gw.signer.key_set_document())
+        out_dir.mkdir(parents=True, exist_ok=True)
+        say(f"  Private payment journal: {journal}")
 
-        llm = AsyncOpenAI()
-    else:
-        llm = ScriptedLLM()
+        if live_llm:
+            from openai import AsyncOpenAI
 
-    scene("Setup")
-    say(f"  PayPal:  {'sandbox (live)' if live_paypal else 'offline fake'}")
-    say(f"  LLM:     {'OpenAI ' + model_from_env() if live_llm else 'scripted model'}")
-    say(f"  Price:   {price} USD, set by the merchant at tool registration")
+            llm = AsyncOpenAI()
+            resources.push_async_callback(llm.close)
+        else:
+            llm = ScriptedLLM()
 
-    gw = Gateway(Path(tempfile.mkdtemp(prefix="amw-paypal-")) / "amw.db")
-    await gw.start()
-    register_checkout_tool(gw.registry, paypal, price_usd=price)
-    demo = Demo(gw, paypal, fake, llm)
-    summary: dict = {"paypal": "live" if live_paypal else "fake", "llm": "live" if live_llm else "scripted"}
-    try:
+        scene("Setup")
+        say(f"  PayPal:  {'sandbox (live)' if live_paypal else 'offline fake'}")
+        say(f"  LLM:     {'OpenAI ' + model_from_env() if live_llm else 'scripted model'}")
+        say(f"  Price:   {price} USD, set by the merchant at tool registration")
+
+        await gw.start()
+        resources.push_async_callback(gw.stop)
+        register_checkout_tool(gw.registry, paypal, price_usd=price)
+        resources.callback(gw.registry.unregister_local, TOOL_NAME)
+        demo = Demo(gw, paypal, fake, llm, journal)
+        summary: dict = {"paypal": "live" if live_paypal else "fake", "llm": "live" if live_llm else "scripted"}
+
         scene("Scene 1: happy path")
         say(f"  The user allows up to {price} USD. The permit is capped at that.")
         creds1, happy = await demo.checkout("agent-happy", price)
@@ -315,10 +337,6 @@ async def run(args: argparse.Namespace) -> dict:
             json.dump(keys, snapshot, indent=2)
         with bundle_path.open("x", encoding="utf-8") as receipt_file:
             json.dump(bundle, receipt_file, indent=2)
-    finally:
-        gw.registry.unregister_local(TOOL_NAME)
-        await gw.stop()
-        await paypal.aclose()
 
     say("  Gateway stopped. Verifying from files only:")
     say(f"    {bundle_path}")
@@ -338,6 +356,12 @@ async def run(args: argparse.Namespace) -> dict:
         offline_verified=result.ok, edited_copy=forged.status.value,
         bundle_path=str(bundle_path), keys_path=str(keys_path),
     )
+    # Allow consecutive offline demos only after every scene has passed.
+    # Interrupted, explicitly named and sandbox journals stay reserved.
+    if recovery_dir is None and not live_paypal and not live_llm:
+        journal = journal.rename(out_dir / f".amw-run-{receipt_id}")
+    say(f"  Recovery directory: {journal}")
+    summary["recovery_dir"] = str(journal)
     return summary
 
 
@@ -351,9 +375,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     llm = parser.add_mutually_exclusive_group()
     llm.add_argument("--openai", action="store_true", help="send model requests to OpenAI")
     llm.add_argument("--mock-llm", action="store_true", help="use the scripted LLM (default)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--recovery-dir", type=Path, help="reserve a new private directory for this run")
+    mode.add_argument("--resume", type=Path, help="read signed receipts from a stopped run offline")
     parser.add_argument("--out", default="out", help="where receipt files are written")
     parser.add_argument("--json", action="store_true", help="print a JSON summary at the end")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.resume is not None and (args.paypal_sandbox or args.openai):
+        parser.error("--resume is offline and cannot be combined with provider flags")
+    return args
 
 
 def main() -> None:

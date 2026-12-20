@@ -92,6 +92,10 @@ class Governor:
             "audit_event_id": None,
             "created_at": now().isoformat(),
         }
+        # Bind the reserved provider operation without disclosing the key
+        # in portable receipts. Denials have no provider reservation.
+        if op.get("provider_operation_id"):
+            fields["provider_operation_hash"] = sha256_hex(op["provider_operation_id"])
         receipt, bundle = self.signer.sign_receipt(fields)
         self.store.save_receipt(receipt, bundle)
         return receipt

@@ -1,4 +1,4 @@
-"""A small MIT reference gateway written for this demo.
+"""A small Apache-2.0 reference gateway written for this demo.
 
 It serves the HTTP contract the vendored ``b2a_sdk`` client speaks (wallets,
 API keys, permits, MCP ``tools/call``, signed receipts, the published key

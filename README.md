@@ -29,7 +29,7 @@ Judge run with PayPal SANDBOX: set `PAYPAL_CLIENT_ID` and `PAYPAL_CLIENT_SECRET`
 
 ```bash
 set -a; . ./.env; set +a
-.venv/bin/python demo.py --paypal-sandbox --openai
+.venv/bin/python demo.py --paypal-sandbox --openai --recovery-dir out/sandbox-run
 ```
 
 The PayPal sandbox card capture path has not been verified against the remote sandbox from this repository. The offline command above is the reproducible judge path.
@@ -73,7 +73,7 @@ python3 -m venv .venv
 
 `requirements.txt` installs the two vendored SDKs from `vendor/` and this project, all editable, plus their PyPI dependencies. With `uv` it is `uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -r requirements.txt`.
 
-Source archives include both vendored SDK sources and their licenses. Unpack the archive and run the same installation command from its root. The demo wheel alone requires the SDKs to be installed separately. CI runs the offline tests in a clean environment from the archive, then exercises the installed wheel.
+Source archives include both vendored SDK sources and their licenses. Unpack the archive and run the same installation command from its root. The demo wheel alone requires the SDKs to be installed separately. CI runs the offline tests in a clean environment from the archive, then exercises the installed wheel. A separate CI job runs the same source tests against a pinned checkout of the canonical AMW SDK and OpenAI adapter, including checks on the actual MCP metadata received by the gateway.
 
 ## Run
 
@@ -87,7 +87,7 @@ With real services, fill in `.env` (copy it from `.env.example`) and load it fir
 
 ```bash
 set -a; . ./.env; set +a
-.venv/bin/python demo.py --paypal-sandbox --openai
+.venv/bin/python demo.py --paypal-sandbox --openai --recovery-dir out/sandbox-run
 ```
 
 The default run stays offline even when credentials are present. Use `--paypal-sandbox` to enable PayPal sandbox orders and `--openai` to enable model requests. Each flag requires its own credentials and works independently. The original `--mock-paypal` and `--mock-llm` flags still work. Add `--json` for a machine readable summary.
@@ -130,17 +130,36 @@ The gateway reserves the wallet debit, permit spend and provider operation ID in
 * **Definite decline** restores credits and permit spend once. The signed tool error replays under the same key.
 * **Unknown delivery** can occur after a lost reply, a pending capture, or inconsistent evidence. After an ambiguous capture write the client tries to read the order. If the result remains uncertain, the gateway signs `delivery_uncertain` and keeps both reservations. The demo stops and prints the journal location.
 
-If delivery is uncertain, keep the database private and record the receipt ID. Check the sandbox merchant's order and capture history against the order reference in the stored error data, when present. Confirm the amount, currency and final capture status. If no reference exists or the evidence conflicts, leave the hold in place for manual reconciliation. The demo does not automate settlement. **Do not rerun the CLI to recover a payment.** Each invocation creates a fresh database and wallets.
+### Resume an interrupted run
+
+Before the first checkout, the CLI reserves a private, single-use directory. Use a path that does not exist yet. Run the first command only for a new purchase. After the process has stopped, use the second command to inspect the existing run offline.
+
+```bash
+.venv/bin/python demo.py --mock-paypal --mock-llm --recovery-dir out/offline-run
+.venv/bin/python demo.py --resume out/offline-run --json
+```
+
+For the sandbox example above, the recovery command is `python demo.py --resume out/sandbox-run --json`. Keep the entire directory private. It contains the SQLite journal, the runner's operation and permit records and a snapshot of the public verification keys. Private signing keys and admin credentials stay in memory. Use durable storage across restarts, including a mounted volume when running in a container.
+
+Before checkout, the CLI writes and syncs the public key snapshot. On POSIX it also syncs the journal and every affected directory up to the first existing parent. It syncs the journal directory again after each operation or permit file replacement. A sync failure stops the run and leaves the reservation in place. A payment may already have been captured, so use `--resume` to check the recorded outcome. Sandbox payments require POSIX and storage that supports directory synchronization. Offline demos can still run on other platforms, where a sudden power loss may erase unsynced directory entries.
+
+New payment receipts sign a digest of the reserved provider operation ID, including on definite declines. Earlier payment journals without this signed digest require manual reconciliation. Keep the original journal and check PayPal order and capture history before considering another payment. Older portable receipts can still be verified independently.
+
+Recovery verifies the existing signed receipts and permits against the original keys. It matches each operation to its stored payment details, wallet balance and ledger entries, including refunds. The stored permit request must match the signed authorization. Each agent wallet must have one provision and at most one checkout. A provision without a checkout is allowed only when its balance remains intact. It prints the recorded outcomes even if the gateway reply was lost after committing the receipt. It never starts the gateway, requests a permit, dispatches a payment or contacts a model. Unfinished scenes do not run. A missing or inconsistent journal, an open reservation or an uncertain payment stops recovery with a nonzero exit. Keep the original files for review. Never choose a new path to retry an earlier purchase.
+
+Without `--recovery-dir`, the CLI reserves `.amw-run` inside the output directory. A fully successful offline run moves that journal next to its receipt under `.amw-run-<receipt_id>` so another offline demonstration can start. Named, interrupted and network-enabled runs keep their original directory reserved. The JSON summary includes `recovery_dir`. Different directories have independent operation identities.
+
+If delivery is uncertain, keep the database private and record the receipt ID. Check the sandbox merchant's order and capture history against the order reference in the stored error data, when present. Confirm the amount, currency and final capture status. If no reference exists or the evidence conflicts, leave the hold in place for manual reconciliation. The demo does not automate settlement. **Do not start another checkout to recover a payment.** Use only the offline recovery command with the original directory.
 
 Before upgrading an existing database, stop its sole writer, save a backup and reconcile unresolved legacy transactions. Opening the file adds a nullable `operations.provider_operation_id` column. Old rows retain their original keys and stored outcomes. Startup marks interrupted rows as uncertain without sending another PayPal request.
 
 ## Limits worth knowing
 
 * The gateway prices a tool per call from its registration, not from the call arguments. That is why the merchant fixes the price at registration and the permit cap is compared against it.
-* Recovery of interrupted operations requires opening the same SQLite database. The operation journal lives in a temporary directory and can be lost when that directory is cleared.
+* Keep the original recovery directory until settlement is confirmed. A deleted journal cannot be recovered by generating a new one.
 * A fresh private signing key lives in memory for each run. Keep each `<receipt_id>.json` with its `trust-keys-<receipt_id>.json` public key snapshot. Older runs need their original `trust-keys.json`. New runs leave that file untouched and cannot recover a lost snapshot.
 * SQLite is used from one event loop with one connection. That is right for a demo running in one process and wrong for a multi process server.
-* `GovernedToolRunner` stores operation records in memory in this demo. A real agent that must survive a crash should pass `JsonFileOperationKeyStore` or its own store.
+* The CLI passes a separate `JsonFileOperationKeyStore` per agent wallet. Direct calls to `run_checkout_agent` must supply their own durable store if the process can restart.
 
 ## License
 

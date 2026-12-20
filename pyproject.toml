@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "amw-paypal-agent-demo"
 version = "0.1.0"
-description = "An OpenAI agent that pays through PayPal sandbox behind permits, idempotency and signed receipts, on a small MIT reference gateway"
+description = "An OpenAI agent that pays through PayPal sandbox behind permits, idempotency and signed receipts, on a small Apache-2.0 reference gateway"
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -25,7 +25,7 @@ dependencies = [
 dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 
 [tool.setuptools]
-py-modules = ["agent", "demo", "fakes", "gateway", "paypal_client", "paypal_tool"]
+py-modules = ["agent", "demo", "fakes", "gateway", "paypal_client", "paypal_tool", "recovery"]
 packages = ["mini_gateway"]
 
 [tool.pytest.ini_options]

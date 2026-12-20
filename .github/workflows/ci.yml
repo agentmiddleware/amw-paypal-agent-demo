@@ -9,19 +9,24 @@ permissions:
 
 jobs:
   test:
+    # The main ruleset requires these two names. Each covers both client pairs.
+    name: test (${{ matrix.python-version }})
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install
-        run: pip install -r requirements.txt
-      - name: Test
-        run: pytest -q
+      - name: Install the vendored clients
+        run: python -m pip install -r requirements.txt
+      - name: Test with the vendored clients
+        run: python -m pytest -q
       - name: Verify the unpacked source archive and wheel in a fresh environment
         run: |
           python -m pip install build
@@ -34,3 +39,26 @@ jobs:
           .venv/bin/python -m pytest -q
           .venv/bin/python -m pip install --no-deps --force-reinstall "$GITHUB_WORKSPACE"/dist/*.whl
           .venv/bin/python -I -m demo --mock-paypal --mock-llm
+      - name: Check out the canonical SDK and OpenAI adapter
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: agentmiddleware/agent-middleware
+          ref: 164e67c155ae972fb3a45af908e0058b3cf907cd
+          path: .amw-source
+          persist-credentials: false
+          sparse-checkout: |
+            sdk/python
+            integrations/openai-agent-middleware
+      - name: Test with the pinned canonical clients in an isolated environment
+        run: |
+          # Installing the demo would also install the vendored b2a-sdk.
+          # Exercise this checkout against amw-sdk's compatibility import.
+          env_dir=$(mktemp -d "$RUNNER_TEMP/paypal-canonical.XXXXXXXX")
+          python -m venv "$env_dir"
+          py="$env_dir/bin/python"
+          "$py" -m pip install './.amw-source/sdk/python[verify]' \
+            ./.amw-source/integrations/openai-agent-middleware \
+            'starlette>=0.40' 'openai>=1.40' 'pytest>=8' 'pytest-asyncio>=0.24'
+          "$py" -m pip check
+          "$py" -I -c "from importlib.metadata import version; assert version('amw-sdk') == '0.6.0'"
+          "$py" -I -m pytest -q
