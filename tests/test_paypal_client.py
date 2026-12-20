@@ -100,3 +100,23 @@ async def test_capture_timeout_retry_reuses_request_id_and_captures_once():
     assert fake.captures == ["CAPTURE-0001"]
     assert client.distinct_captures == 1
     await client.aclose()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"{", b"[]", b'{"expires_in":3600}', b'{"access_token":"fake-token","expires_in":1e309}'],
+)
+async def test_malformed_oauth_is_a_typed_error_and_leaves_token_unset(payload):
+    import httpx
+
+    def endpoint(request):
+        assert request.url.path == "/v1/oauth2/token"
+        return httpx.Response(200, content=payload)
+
+    client = PayPalClient(base_url="https://paypal.invalid", transport=httpx.MockTransport(endpoint))
+    try:
+        with pytest.raises(PayPalError, match="Malformed PayPal OAuth response"):
+            await client.capture_order("ORDER-0001", amw_idempotency_key="oauth-test")
+        assert client._token is None
+    finally:
+        await client.aclose()

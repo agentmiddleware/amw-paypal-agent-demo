@@ -144,11 +144,19 @@ class PayPalClient:
         )
         if response.status_code != 200:
             raise PayPalError("PayPal OAuth failed", status_code=response.status_code)
-        body = response.json()
-        self._token = body["access_token"]
-        # Refresh a minute early so a token never expires mid-request.
-        self._token_expires_at = time.monotonic() + max(int(body.get("expires_in", 0)) - 60, 0)
-        return self._token
+        try:
+            body = response.json(object_pairs_hook=_unique_fields)
+            if not isinstance(body, dict):
+                raise ValueError("expected an OAuth object")
+            token = body.get("access_token")
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError("missing access token")
+            # Refresh a minute early so a token never expires mid-request.
+            expires_at = time.monotonic() + max(int(body.get("expires_in", 0)) - 60, 0)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            raise PayPalError("Malformed PayPal OAuth response") from None
+        self._token, self._token_expires_at = token, expires_at
+        return token
 
     async def _post(self, path: str, *, request_id: str, json: dict[str, Any]) -> dict[str, Any]:
         # OAuth is always resolved before this write, outside the retry loop.

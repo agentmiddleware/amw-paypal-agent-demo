@@ -102,11 +102,28 @@ async def test_old_operations_replay_or_recover_without_new_provider_ids(tmp_pat
 
 
 @pytest.mark.parametrize("failure", ["timeout", "oauth", "status", "malformed"])
+@pytest.mark.parametrize("reply", ["lost", "unknown_issue", "mixed_issues", "malformed_4xx"])
 async def test_lost_capture_with_inconclusive_lookup_is_signed_and_replayed(
-    live_gateway, fake_paypal, paypal, monkeypatch, failure
+    live_gateway, fake_paypal, paypal, monkeypatch, failure, reply
 ):
     gw = live_gateway
-    fake_paypal.drop_capture_responses = 2
+    if reply == "lost":
+        fake_paypal.drop_capture_responses = 2
+    else:
+        original_post = paypal._http.post
+
+        async def unrecognized(path, **kwargs):
+            response = await original_post(path, **kwargs)
+            if not path.endswith("/capture"):
+                return response
+            if reply == "malformed_4xx":
+                return httpx.Response(400, content=b"{")
+            details = [{"issue": "UNKNOWN_ISSUE"}]
+            if reply == "mixed_issues":
+                details.insert(0, {"issue": "ORDER_NOT_APPROVED"})
+            return httpx.Response(422, json={"name": "UNPROCESSABLE_ENTITY", "details": details})
+
+        monkeypatch.setattr(paypal._http, "post", unrecognized)
     original = paypal.get_order
 
     async def inconclusive(order_id):
