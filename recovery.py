@@ -24,7 +24,7 @@ from b2a_sdk.receipt_verifier import (
 )
 from openai_b2a.runner import operation_key_for
 
-from mini_gateway.governance import DENIED
+from mini_gateway.governance import DENIED, parse_time
 from mini_gateway.signing import canonical_json, sha256_hex
 from mini_gateway.store import COMPLETED
 from paypal_tool import TOOL_NAME
@@ -33,6 +33,13 @@ from paypal_tool import TOOL_NAME
 def new_journal(directory: Path, public_keys: dict) -> None:
     # Exclusive creation is also the writer lock. Even a crash before the
     # first database commit leaves the directory reserved.
+    # Track the nearest existing ancestor as well. Each new directory
+    # needs a durable name in its parent before checkout can start.
+    directories = [directory]
+    for parent in directory.parents:
+        directories.append(parent)
+        if parent.exists():
+            break
     try:
         directory.mkdir(parents=True, mode=0o700, exist_ok=False)
     except FileExistsError:
@@ -44,6 +51,13 @@ def new_journal(directory: Path, public_keys: dict) -> None:
         json.dump(public_keys, snapshot)
         snapshot.flush()
         os.fsync(snapshot.fileno())
+    if os.name == "posix":
+        for path in directories:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
 
 
 def _regular_file(file: Path) -> None:
@@ -52,7 +66,7 @@ def _regular_file(file: Path) -> None:
         raise ValueError("expected a private file")
 
 
-def _runner_records(directory: Path) -> dict[tuple[str, str], tuple[dict, str]]:
+def _runner_records(directory: Path) -> dict[tuple[str, str], tuple[dict, dict]]:
     records = {}
     for file in directory.glob("*.runner.json"):
         _regular_file(file)
@@ -74,7 +88,7 @@ def _runner_records(directory: Path) -> dict[tuple[str, str], tuple[dict, str]]:
             or permit["expires_at"] != payload["expires_at"]
         ):
             raise ValueError("inconsistent runner identity")
-        records[(wallet, record["idempotency_key"])] = (record, sha256_hex(payload))
+        records[(wallet, record["idempotency_key"])] = (record, payload)
     return records
 
 
@@ -104,7 +118,7 @@ def _verify_result(envelope: dict, receipt: dict, claims: dict, bundle: dict) ->
         raise ValueError("unexpected denial")
 
 
-def _verify_permit(permit: sqlite3.Row, claims: dict, keys: dict) -> None:
+def _verify_permit(permit: sqlite3.Row, claims: dict, keys: dict, payload: dict | None) -> None:
     # MiniGateway signs the complete permit body, including its key ID.
     # Spend is accounted for separately, after the checkout finishes.
     body = json.loads(permit["body"])
@@ -119,6 +133,16 @@ def _verify_permit(permit: sqlite3.Row, claims: dict, keys: dict) -> None:
         or Decimal(permit["spent"]) != Decimal(claims["credits_charged"])
     ):
         raise ValueError("inconsistent permit evidence")
+    if payload is not None and (
+        sha256_hex(payload) != permit["request_hash"]
+        or Decimal(str(payload["max_credits"])) != Decimal(body["max_credits"])
+        or parse_time(payload["expires_at"]) != parse_time(body["expires_at"])
+        or payload["scopes"] != body["scopes"]
+        or payload["allowed_tools"] != body["allowed_tools"]
+        or payload["subject_key_id"] != body["subject_key_id"]
+        or ("nonce" in payload and payload["nonce"] != body["nonce"])
+    ):
+        raise ValueError("runner request differs from signed permit")
 
 
 def _check_postings(op: sqlite3.Row, claims: dict, postings: dict) -> None:
@@ -128,7 +152,11 @@ def _check_postings(op: sqlite3.Row, claims: dict, postings: dict) -> None:
     charged = Decimal(claims["credits_charged"])
     outcome = claims["outcome"]
     if outcome in ("success", "tool_error"):
-        if authorized <= 0 or not re.fullmatch("[0-9a-f]{64}", op["provider_operation_id"] or ""):
+        provider_id = op["provider_operation_id"]
+        if (
+            authorized <= 0 or not re.fullmatch("[0-9a-f]{64}", provider_id or "")
+            or sha256_hex(provider_id) != claims["provider_operation_hash"]
+        ):
             raise ValueError("missing payment reservation")
         if postings.pop(op["ledger_entry_id"]) != (wallet, key, "charge", -authorized):
             raise ValueError("inconsistent charge")
@@ -168,6 +196,16 @@ def _receipts(directory: Path) -> list[dict]:
             r["entry_id"]: (r["wallet_id"], r["idempotency_key"], r["action"], Decimal(r["amount"]))
             for r in conn.execute("SELECT * FROM ledger WHERE action != 'provision'")
         }
+        # Check every agent wallet, including a provision that was interrupted
+        # before checkout and a paid wallet whose operation evidence was lost.
+        wallets = {}
+        for row in conn.execute(
+            "SELECT w.wallet_id, w.balance, l.amount FROM wallets w LEFT JOIN ledger l "
+            "ON l.wallet_id=w.wallet_id AND l.action='provision' WHERE w.kind='agent'"
+        ):
+            if row["wallet_id"] in wallets or row["amount"] is None:
+                raise ValueError("expected one provision per agent wallet")
+            wallets[row["wallet_id"]] = Decimal(row["amount"]) - Decimal(row["balance"])
         for op in conn.execute("SELECT * FROM operations ORDER BY rowid"):
             if op["state"] != COMPLETED or op["tool"] != TOOL_NAME:
                 raise ValueError("incomplete operation")
@@ -178,15 +216,15 @@ def _receipts(directory: Path) -> list[dict]:
             # the three model-driven checkouts. A runner may have lost the
             # gateway reply before it could save the final receipt ID.
             permit = permits.pop(op["permit_id"])
+            payload = None
             if op["idempotency_key"] == "demo-denial-retry":
                 if permit["idempotency_key"] != "demo-denial-permit" or "error" not in envelope:
                     raise ValueError("invalid denial replay")
             else:
-                record, request_hash = records.pop((op["wallet_id"], op["idempotency_key"]))
+                record, payload = records.pop((op["wallet_id"], op["idempotency_key"]))
                 if (
                     record["permit_id"] != op["permit_id"] or record["receipt_id"] not in (None, receipt_id)
                     or record["permit_idempotency_key"] != permit["idempotency_key"]
-                    or request_hash != permit["request_hash"]
                 ):
                     raise ValueError("runner and gateway disagree")
             row = receipts.pop(receipt_id)
@@ -208,18 +246,13 @@ def _receipts(directory: Path) -> list[dict]:
             if any(claims[k] != v for k, v in expected.items()) or claims["outcome"] == "delivery_uncertain":
                 raise ValueError("unconfirmed receipt")
             _verify_result(envelope, body["receipt"], claims, bundle)
-            _verify_permit(permit, claims, keys)
+            _verify_permit(permit, claims, keys, payload)
             _check_postings(op, claims, postings)
             charged = Decimal(claims["credits_charged"])
-            # Each demo agent receives exactly one provision and one checkout.
-            (wallet,) = conn.execute(
-                "SELECT balance, amount FROM wallets JOIN ledger USING(wallet_id) "
-                "WHERE wallet_id=? AND kind='agent' AND action='provision'", (op["wallet_id"],)
-            )
-            if Decimal(wallet["balance"]) != Decimal(wallet["amount"]) - charged:
+            if wallets.pop(op["wallet_id"]) != charged:
                 raise ValueError("inconsistent wallet balance")
             recovered.append({key: claims[key] for key in ("receipt_id", "outcome", "credits_charged")})
-    if not recovered or records or receipts or permits or postings:
+    if not recovered or records or receipts or permits or postings or any(wallets.values()):
         raise ValueError("incomplete operation history")
     return recovered
 

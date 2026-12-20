@@ -182,6 +182,8 @@ async def run(args: argparse.Namespace) -> dict:
 
     live_paypal = getattr(args, "paypal_sandbox", False)
     live_llm = getattr(args, "openai", False)
+    if live_paypal and os.name != "posix":
+        raise SystemExit("Sandbox payments require POSIX journal directory synchronization.")
     if live_llm and not os.environ.get("OPENAI_API_KEY", "").strip():
         raise SystemExit("--openai requires OPENAI_API_KEY")
     fake = None

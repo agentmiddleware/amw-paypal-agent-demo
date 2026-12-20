@@ -307,3 +307,137 @@ async def test_resume_requires_a_matching_refund_for_a_definite_decline(tmp_path
         db.execute("DELETE FROM ledger WHERE action='refund'")
     with pytest.raises(SystemExit, match="Reconciliation required"):
         await demo.run(args)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX directory fsync")
+@pytest.mark.parametrize("failure", [False, True])
+async def test_reservation_is_durable_before_gateway_start(tmp_path, monkeypatch, failure):
+    root = tmp_path / "new" / "nested" / "journal"
+    args = demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)])
+    synced = []
+    real_sync = os.fsync
+
+    def record_sync(fd):
+        for path in (root / "public-keys.json", root, root.parent, root.parent.parent, tmp_path):
+            if path.exists() and os.path.samestat(path.stat(), os.fstat(fd)):
+                synced.append(path)
+                if failure and path == root.parent:
+                    raise OSError("reservation not durable")
+        real_sync(fd)
+
+    monkeypatch.setattr(os, "fsync", record_sync)
+    monkeypatch.setattr(demo.Gateway, "start", no_dispatch)
+    if failure:
+        with pytest.raises(OSError, match="reservation not durable"):
+            await demo.run(args)
+        with pytest.raises(SystemExit, match="already exists"):
+            await demo.run(args)
+    else:
+        with pytest.raises(AssertionError, match="cannot start"):
+            await demo.run(args)
+        assert synced == [root / "public-keys.json", root, root.parent, root.parent.parent, tmp_path]
+
+
+@pytest.mark.parametrize("field", ["max_credits", "expires_at", "scopes", "allowed_tools", "subject_key_id"])
+async def test_rehashed_runner_payload_must_match_signed_permit(tmp_path, field):
+    from mini_gateway.signing import sha256_hex
+
+    root = tmp_path / "journal"
+    await demo.run(demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)]))
+    op = read_db(root)[0]
+    runner = root / f"{op['wallet_id']}.runner.json"
+    data = json.loads(runner.read_text())
+    (permit,) = data["permits"].values()
+    payload = permit["request_payload"]
+    if field == "max_credits":
+        payload[field] = "9999"
+    elif field == "expires_at":
+        payload[field] = permit["expires_at"] = "2099-01-01T00:00:00+00:00"
+    elif field == "subject_key_id":
+        payload[field] = "other"
+    else:
+        payload[field] = []
+    runner.write_text(json.dumps(data))
+    with closing(sqlite3.connect(root / "amw.db")) as db, db:
+        db.execute("UPDATE permits SET request_hash=? WHERE permit_id=?", (sha256_hex(payload), op["permit_id"]))
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(demo.parse_args(["--resume", str(root)]))
+
+
+@pytest.mark.parametrize("declined", [False, True])
+async def test_replaced_provider_operation_requires_reconciliation(tmp_path, monkeypatch, fake_paypal, declined):
+    root = tmp_path / "journal"
+    args = demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)])
+    if declined:
+        fake_paypal.fail_captures_with = "INSTRUMENT_DECLINED"
+        monkeypatch.setattr(demo, "FakePayPal", lambda: fake_paypal)
+        with pytest.raises(SystemExit, match="happy path did not capture"):
+            await demo.run(args)
+    else:
+        await demo.run(args)
+    op = read_db(root)[0]
+    with closing(sqlite3.connect(root / "amw.db")) as db, db:
+        db.execute("UPDATE operations SET provider_operation_id=? WHERE wallet_id=?", ("a" * 64, op["wallet_id"]))
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(demo.parse_args(["--resume", str(root)]))
+
+
+async def test_missing_paid_operation_still_requires_wallet_reconciliation(tmp_path):
+    root = tmp_path / "journal"
+    await demo.run(demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)]))
+    wallet = read_db(root)[0]["wallet_id"]
+    (root / f"{wallet}.runner.json").unlink()
+    with closing(sqlite3.connect(root / "amw.db")) as db, db:
+        db.execute("DELETE FROM operations WHERE wallet_id=?", (wallet,))
+        db.execute("DELETE FROM receipts WHERE wallet_id=?", (wallet,))
+        db.execute("DELETE FROM permits WHERE issuer_wallet_id=?", (wallet,))
+        db.execute("DELETE FROM ledger WHERE wallet_id=? AND action='charge'", (wallet,))
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(demo.parse_args(["--resume", str(root)]))
+
+
+async def test_interruption_after_provision_keeps_earlier_receipt_recoverable(tmp_path, monkeypatch):
+    root = tmp_path / "journal"
+    original = demo.Gateway.provision_agent
+
+    async def interrupt(gateway, agent_id):
+        credentials = await original(gateway, agent_id)
+        if agent_id == "agent-retry":
+            raise RuntimeError("stopped after provision")
+        return credentials
+
+    monkeypatch.setattr(demo.Gateway, "provision_agent", interrupt)
+    with pytest.raises(RuntimeError, match="stopped after provision"):
+        await demo.run(demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)]))
+    result = await demo.run(demo.parse_args(["--resume", str(root)]))
+    (receipt,) = result["receipts"]
+    assert receipt["outcome"] == "success"
+
+
+async def test_sandbox_requires_directory_sync_before_provider_setup(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    args = demo.parse_args(["--paypal-sandbox", "--out", str(tmp_path)])
+    monkeypatch.setattr(demo, "os", SimpleNamespace(name="nt", environ={}))
+    monkeypatch.setattr(demo, "PayPalClient", no_dispatch)
+    with pytest.raises(SystemExit, match="POSIX"):
+        await demo.run(args)
+    assert not list(tmp_path.iterdir())
+
+
+async def test_prior_journal_without_authenticated_provider_binding_needs_reconciliation(tmp_path, monkeypatch):
+    from mini_gateway.signing import Signer
+
+    original = Signer.sign_receipt
+
+    def sign_prior_receipt(signer, fields):
+        fields = dict(fields)
+        fields.pop("provider_operation_hash", None)
+        return original(signer, fields)
+
+    monkeypatch.setattr(Signer, "sign_receipt", sign_prior_receipt)
+    root = tmp_path / "journal"
+    summary = await demo.run(demo.parse_args(["--out", str(tmp_path), "--recovery-dir", str(root)]))
+    assert summary["offline_verified"]
+    with pytest.raises(SystemExit, match="Reconciliation required"):
+        await demo.run(demo.parse_args(["--resume", str(root)]))
