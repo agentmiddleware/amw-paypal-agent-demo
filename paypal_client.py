@@ -12,6 +12,7 @@ id and PayPal returns the original result instead of acting again.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import time
 from decimal import Decimal
@@ -25,25 +26,28 @@ SANDBOX_BASE_URL = "https://api-m.sandbox.paypal.com"
 class PayPalError(Exception):
     """A PayPal call failed. Carries status and PayPal's error name only."""
 
-    def __init__(self, message: str, *, status_code: int | None = None, ambiguous: bool = False) -> None:
+    def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
-        # True when no response arrived: PayPal may or may not have acted.
-        self.ambiguous = ambiguous
 
 
-def paypal_request_id(amw_idempotency_key: str, operation: str) -> str:
-    """PayPal-Request-Id for one PayPal write made under one AMW key.
+class PayPalWriteUncertain(PayPalError):
+    """PayPal may have acted on a write whose result could not be established."""
 
-    A SHA-256 hash of the AMW idempotency key. The operation name is mixed in
-    because create-order and capture are different PayPal calls: reusing one
-    request id for both could make PayPal answer the capture with the cached
-    create-order response.
+
+def paypal_request_id(amw_idempotency_key: str, operation: str, *, wallet_id: str | None = None) -> str:
+    """Derive a stable ID for a PayPal operation under an AMW key.
+
+    Governed calls include the gateway-authorized wallet in the ID.
     """
     key = amw_idempotency_key.strip()
     if not key:
         raise ValueError("amw_idempotency_key must not be blank")
-    return hashlib.sha256(f"{operation}:{key}".encode()).hexdigest()
+    # Preserve request IDs for direct client callers that do not supply a wallet.
+    material = f"{operation}:{key}"
+    if wallet_id is not None:
+        material = json.dumps([operation, wallet_id, key], separators=(",", ":"))
+    return hashlib.sha256(material.encode()).hexdigest()
 
 
 class PayPalClient:
@@ -106,11 +110,21 @@ class PayPalClient:
         )
         if response.status_code != 200:
             raise PayPalError("PayPal OAuth failed", status_code=response.status_code)
-        body = response.json()
-        self._token = body["access_token"]
-        # Refresh a minute early so a token never expires mid-request.
-        self._token_expires_at = time.monotonic() + max(int(body.get("expires_in", 0)) - 60, 0)
-        return self._token
+        try:
+            body = response.json()
+            if not isinstance(body, dict):
+                raise ValueError("expected OAuth object")
+            token = body.get("access_token")
+            if not isinstance(token, str) or not token.strip():
+                raise ValueError("missing OAuth access token")
+            expires_in = int(body.get("expires_in", 0))
+            # Refresh a minute early so a token never expires mid-request.
+            expires_at = time.monotonic() + max(expires_in - 60, 0)
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            raise PayPalError("Malformed PayPal OAuth response") from None
+        self._token = token
+        self._token_expires_at = expires_at
+        return token
 
     async def _post(self, path: str, *, request_id: str, json: dict[str, Any]) -> dict[str, Any]:
         token = await self._access_token()
@@ -119,15 +133,24 @@ class PayPalClient:
             "PayPal-Request-Id": request_id,
             "Prefer": "return=representation",
         }
+        response_lost = False
         for attempt in range(1, self._max_attempts + 1):
             try:
                 response = await self._http.post(path, headers=headers, json=json)
                 break
-            except httpx.TransportError:
+            except httpx.RequestError:
+                response_lost = True
                 # Same PayPal-Request-Id on the retry, so PayPal replays.
                 if attempt == self._max_attempts:
-                    raise PayPalError(f"PayPal unreachable on {path}", ambiguous=True) from None
-        return self._check(path, response)
+                    raise PayPalWriteUncertain("PayPal write response unavailable") from None
+        try:
+            return self._check(path, response)
+        except PayPalError as exc:
+            if response_lost or exc.status_code is None or response.status_code in (408, 409, 429) or not (
+                400 <= response.status_code < 500
+            ):
+                raise PayPalWriteUncertain("PayPal write outcome unavailable") from None
+            raise
 
     async def get_order(self, order_id: str) -> dict[str, Any]:
         token = await self._access_token()
@@ -137,16 +160,24 @@ class PayPalClient:
 
     @staticmethod
     def _check(path: str, response: httpx.Response) -> dict[str, Any]:
+        try:
+            body = response.json()
+        except (ValueError, RecursionError):
+            body = None
         if response.status_code not in (200, 201):
-            name = ""
-            try:
-                name = response.json().get("name", "")
-            except ValueError:
-                pass
+            name = body.get("name", "") if isinstance(body, dict) else ""
+            details = body.get("details") if isinstance(body, dict) else None
+            if isinstance(details, list) and any(
+                isinstance(detail, dict) and detail.get("issue") == "ORDER_ALREADY_CAPTURED"
+                for detail in details
+            ):
+                raise PayPalWriteUncertain("PayPal reports the order was already captured")
             raise PayPalError(
                 f"PayPal {path} failed: {name or 'error'}", status_code=response.status_code
             )
-        return response.json()
+        if not isinstance(body, dict):
+            raise PayPalError("Malformed PayPal order response")
+        return body
 
     async def create_order(
         self,
@@ -155,6 +186,7 @@ class PayPalClient:
         currency: str,
         description: str,
         amw_idempotency_key: str,
+        wallet_id: str | None = None,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "intent": "CAPTURE",
@@ -177,21 +209,35 @@ class PayPalClient:
                     "expiry": os.environ.get("PAYPAL_SANDBOX_CARD_EXPIRY", "").strip(),
                 }
             }
-        order = await self._post(
-            "/v2/checkout/orders",
-            request_id=paypal_request_id(amw_idempotency_key, "create"),
-            json=body,
-        )
+        try:
+            order = await self._post(
+                "/v2/checkout/orders",
+                request_id=paypal_request_id(amw_idempotency_key, "create", wallet_id=wallet_id),
+                json=body,
+            )
+        except PayPalWriteUncertain as exc:
+            if card_number:
+                raise
+            # A create without a payment source cannot capture funds.
+            raise PayPalError(str(exc)) from None
+        order_id = order.get("id")
+        if not isinstance(order_id, str) or not order_id.strip() or order.get("status") not in (
+            "CREATED", "APPROVED", "SAVED", "PAYER_ACTION_REQUIRED", "COMPLETED", "VOIDED"
+        ):
+            error = PayPalWriteUncertain if card_number else PayPalError
+            raise error("PayPal create returned an unusable order")
         capture_id = first_capture_id(order)
         if capture_id:  # PayPal completed the capture in the create call
             self.capture_ids.append(capture_id)
         return order
 
-    async def capture_order(self, order_id: str, *, amw_idempotency_key: str) -> dict[str, Any]:
+    async def capture_order(
+        self, order_id: str, *, amw_idempotency_key: str, wallet_id: str | None = None
+    ) -> dict[str, Any]:
         self.capture_requests += 1
         result = await self._post(
             f"/v2/checkout/orders/{order_id}/capture",
-            request_id=paypal_request_id(amw_idempotency_key, "capture"),
+            request_id=paypal_request_id(amw_idempotency_key, "capture", wallet_id=wallet_id),
             json={},
         )
         capture_id = first_capture_id(result)
@@ -206,6 +252,7 @@ class PayPalClient:
 
 def first_capture_id(order: dict[str, Any]) -> str | None:
     try:
-        return order["purchase_units"][0]["payments"]["captures"][0]["id"]
+        capture_id = order["purchase_units"][0]["payments"]["captures"][0]["id"]
+        return capture_id if isinstance(capture_id, str) and capture_id.strip() else None
     except (KeyError, IndexError, TypeError):
         return None

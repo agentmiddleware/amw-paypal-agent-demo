@@ -117,8 +117,13 @@ docker compose --profile tests run --rm tests
 ## Limits worth knowing
 
 * The gateway prices a tool per call from its registration, not from the call arguments. That is why the merchant fixes the price at registration and the permit cap is compared against it.
-* The gateway charges before the tool body runs and refunds if the tool raises. If the process dies after PayPal captures but before the receipt is stored, the next start marks that key `delivery_uncertain` and keeps the charge; a human settles it. The PayPal client reuses `PayPal-Request-Id` if the tool body runs again under that key.
+* The gateway debits credits before checkout and refunds a known rejection. If capture is ambiguous, checkout makes one immediate order lookup. A matching completed order with a completed capture ID is success. A failed, malformed, or nonfinal lookup leaves the debit and permit spend in place. An ambiguous create with a payment source and an interrupted checkout also retain the debit. The gateway stores a signed `delivery_uncertain` receipt and replays it for the same key without dispatching again.
+
+For `delivery_uncertain`, record the receipt ID, AMW idempotency key, and available PayPal order or capture IDs. Check PayPal transaction records manually and confirm whether money moved before making any separate credit adjustment. Avoid a fresh checkout key while the original payment is unresolved. There is no automatic external reconciliation, refund, or redispatch for a stored uncertain operation.
 * The signing key is generated per run and lives only in memory, so receipts from an earlier run verify only against the `trust-keys.json` saved from that run.
+
+Keep the gateway's SQLite database across upgrades and back it up before switching versions. New PayPal writes use wallet-scoped request IDs. The existing operation records let the gateway replay terminal receipts and recover interrupted checkouts as uncertain without sending another PayPal write. If the database or an affected operation record is lost, pause retries for that checkout, including retries with the original AMW key. Reconcile the payment manually in PayPal using any available order or capture IDs and merchant transaction records. Confirm the payment outcome before attempting another checkout or adjusting credits.
+
 * SQLite is used from one event loop with one connection. That is right for a demo running in one process and wrong for a multi process server.
 * `GovernedToolRunner` stores operation records in memory in this demo. A real agent that must survive a crash should pass `JsonFileOperationKeyStore` or its own store.
 

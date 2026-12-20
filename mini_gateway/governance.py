@@ -12,8 +12,8 @@ Order of operations for ``tools/call``:
    here, before the tool runs and before any charge.
 3. The wallet is debited and the key is marked in flight, in the same
    transaction as the checks above.
-4. The tool runs. If it raises, the charge is refunded. Either way a signed
-   receipt is written and the response is stored under the key.
+4. The tool runs. A known failure is refunded. A tool reporting uncertain
+   delivery keeps its charge. A signed receipt and response are stored under the key.
 
 If the tool is cancelled midway (or the process dies), nobody knows whether
 its side effect happened. The charge is kept, the key is marked
@@ -42,6 +42,10 @@ FORBIDDEN = -32003
 DENIED = -32001
 CONFLICT = -32009
 UNCERTAIN = -32010
+
+
+class ToolDeliveryUncertain(Exception):
+    """The tool may have performed its side effect."""
 
 
 class Refusal(Exception):
@@ -140,12 +144,18 @@ class Governor:
             raise Refusal(INVALID_PARAMS, "unknown_tool")
         if tool.idempotency_key_arg:
             arguments = dict(arguments, **{tool.idempotency_key_arg: key})
+        dispatch_arguments = arguments
+        if tool.wallet_id_arg:
+            if tool.wallet_id_arg in arguments:
+                raise Refusal(INVALID_PARAMS, "invalid_arguments")
+            dispatch_arguments = dict(arguments, **{tool.wallet_id_arg: wallet_id})
         try:
-            inspect.signature(tool.func).bind(**arguments)
+            inspect.signature(tool.func).bind(**dispatch_arguments)
         except TypeError:
             raise Refusal(INVALID_PARAMS, "invalid_arguments") from None
 
         permit_id = context.get("permit_id")
+        # The wallet is already in the durable fingerprint at the top level.
         request_hash = sha256_hex({"tool": name, "arguments": arguments, "wallet_id": wallet_id})
 
         with self.store.transaction():
@@ -197,7 +207,7 @@ class Governor:
                 "ledger_entry_id": entry_id,
             }
             self.store.insert_operation(**op)
-        return None, (tool, op, arguments)
+        return None, (tool, op, dispatch_arguments)
 
     def _check_permit(self, permit_id: Any, *, wallet_id: str, tool: str, price: Decimal) -> None:
         permit = self.store.get_permit(permit_id) if isinstance(permit_id, str) else None
@@ -220,6 +230,9 @@ class Governor:
         price = Decimal(op["credits"])
         try:
             result = await tool.func(**arguments)
+        except ToolDeliveryUncertain:
+            envelope = self.mark_uncertain(op, key_id=caller["key_id"])
+            return dict(envelope, id=request_id)
         except Exception as exc:
             with self.store.transaction():
                 refund_id = self.store.move(
@@ -263,12 +276,14 @@ class Governor:
             self.store.finish_operation(op["wallet_id"], op["idempotency_key"], COMPLETED, envelope)
         return envelope
 
-    def mark_uncertain(self, op: dict, *, key_id: str | None = None) -> None:
+    def mark_uncertain(self, op: dict, *, key_id: str | None = None) -> dict:
         """Keep the charge, sign a ``delivery_uncertain`` receipt, store it."""
         with self.store.transaction():
             receipt = self.write_receipt(op, outcome=DELIVERY_UNCERTAIN, charged=Decimal(op["credits"]), key_id=key_id)
             envelope = rpc_error(None, UNCERTAIN, DELIVERY_UNCERTAIN, {"receipt": receipt})
             self.store.finish_operation(op["wallet_id"], op["idempotency_key"], DELIVERY_UNCERTAIN, envelope)
+
+        return envelope
 
     def recover(self) -> int:
         """On start: keys left in flight by a dead process become uncertain."""

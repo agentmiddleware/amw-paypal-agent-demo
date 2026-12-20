@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import json
+from contextlib import aclosing
 from decimal import Decimal
 
+import httpx
+import pytest
+from b2a_sdk.errors import DeliveryUncertainError
 from b2a_sdk.receipt_verifier import key_set_from_document, verify_bundle
 from openai_b2a import B2AClient
 
 from agent import run_checkout_agent
 from fakes import LostResponseTransport, ScriptedLLM
-from paypal_client import paypal_request_id
-from paypal_tool import TOOL_NAME
+from gateway import Gateway
+from mini_gateway.signing import sha256_hex
+from paypal_client import PayPalClient, paypal_request_id
+from paypal_tool import TOOL_NAME, register_checkout_tool
 
 from .conftest import PRICE
+from .test_mini_gateway import permit, sdk
 
 
 async def _checkout(gateway, *, agent_id, cap, llm=None, transport=None, creds=None, wallet_id=None):
@@ -103,8 +110,7 @@ async def test_cross_wallet_call_is_refused_before_paypal(live_gateway, fake_pay
 
 
 async def test_capture_with_lost_responses_is_looked_up_not_refunded(live_gateway, fake_paypal):
-    # PayPal captures but both capture responses are lost. The tool must not
-    # raise (the gateway would refund the credits while the money moved).
+    # A completed capture in the lookup proves success after both responses are lost.
     fake_paypal.drop_capture_responses = 2
     creds, outcome = await _checkout(live_gateway, agent_id="ambiguous", cap=PRICE)
 
@@ -133,13 +139,53 @@ async def test_model_cannot_choose_the_paypal_request_id(live_gateway, fake_payp
             )
             return completion
 
-    _, outcome = await _checkout(live_gateway, agent_id="inject", cap=PRICE, llm=InjectingLLM())
+    creds, outcome = await _checkout(live_gateway, agent_id="inject", cap=PRICE, llm=InjectingLLM())
 
     assert outcome.status == "captured"
     assert outcome.payment["amount"] == "25.00"
-    expected = paypal_request_id(f"oai-{outcome.tool_call_id}", "capture")
+    expected = paypal_request_id(f"oai-{outcome.tool_call_id}", "capture", wallet_id=creds.wallet_id)
     assert expected in fake_paypal._replays
-    assert paypal_request_id("attacker-chosen", "capture") not in fake_paypal._replays
+    assert paypal_request_id("attacker-chosen", "capture", wallet_id=creds.wallet_id) not in fake_paypal._replays
+
+
+async def test_same_key_is_isolated_between_wallets_and_replays_within_each_wallet(
+    live_gateway, fake_paypal, paypal
+):
+    key = "shared-checkout-key"
+    arguments = {"item": "stickers"}
+    payments = []
+    expected_request_ids = set()
+    for agent_id in ("shared-key-first", "shared-key-second"):
+        creds = await live_gateway.provision_agent(agent_id)
+        async with sdk(live_gateway._gw, creds.api_key) as client:
+            grant = await permit(client, creds.wallet_id, max_credits=2500, tools=(TOOL_NAME,))
+            context = dict(wallet_id=creds.wallet_id, permit_id=grant.permit_id, idempotency_key=key)
+            first = await client.invoke_tool(TOOL_NAME, arguments, **context)
+            for operation in ("create", "capture"):
+                expected_request_ids.add(paypal_request_id(key, operation, wallet_id=creds.wallet_id))
+            assert set(fake_paypal._replays) == expected_request_ids
+
+            # Match the fingerprint already stored by earlier gateway versions.
+            stored = live_gateway._gw.store.get_operation(creds.wallet_id, key)
+            assert stored["request_hash"] == sha256_hex({
+                "tool": TOOL_NAME,
+                "arguments": dict(arguments, amw_idempotency_key=key),
+                "wallet_id": creds.wallet_id,
+            })
+
+            replay = await client.invoke_tool(TOOL_NAME, arguments, **context)
+            assert replay.receipt.receipt_id == first.receipt.receipt_id
+            assert replay.structured_content == first.structured_content
+            payments.append(first.structured_content)
+
+        assert await _tool_debits(live_gateway, creds) == 1
+
+    assert len(expected_request_ids) == 4
+    assert len({payment["order_id"] for payment in payments}) == 2
+    assert len({payment["capture_id"] for payment in payments}) == 2
+    assert len(fake_paypal.captures) == 2
+    assert paypal.capture_requests == 2
+    assert live_gateway.registry.get(TOOL_NAME).input_schema()["required"] == ["item"]
 
 
 async def test_receipt_verifies_offline_and_edits_are_rejected(live_gateway):
@@ -157,3 +203,178 @@ async def test_receipt_verifies_offline_and_edits_are_rejected(live_gateway):
     edited["signing_input"] = bundle["signing_input"].replace("success", "failure", 1)
     assert edited["signing_input"] != bundle["signing_input"]
     assert not verify_bundle(edited, key_set).ok
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["lookup_timeout", "lookup_http", "invalid_json", "invalid_shape", "missing_capture_id",
+     "wrong_order", "nonfinal_order", "pending_capture", "capture_http", "create_timeout",
+     "oauth_refresh_overflow", "unexpected_lookup_error"],
+)
+async def test_uncertain_checkout_holds_charge_and_replays_after_restart(
+    tmp_path, fake_paypal, monkeypatch, failure
+):
+    requests = []
+    fake_paypal.drop_capture_responses = 2
+    if failure == "create_timeout":
+        monkeypatch.setenv("PAYPAL_SANDBOX_CARD_NUMBER", "4111111111111111")
+        monkeypatch.setenv("PAYPAL_SANDBOX_CARD_EXPIRY", "2030-01")
+
+    def endpoint(request):
+        path = request.url.path
+        requests.append((request.method, path, request.headers.get("PayPal-Request-Id")))
+        if failure == "oauth_refresh_overflow" and path == "/v1/oauth2/token":
+            if fake_paypal.captures:
+                return httpx.Response(200, content=b'{"access_token":"fake-token","expires_in":1e309}')
+            return httpx.Response(200, json={"access_token": "fake-token", "expires_in": 0})
+        if failure == "create_timeout" and path == "/v2/checkout/orders":
+            assert "payment_source" in json.loads(request.content)
+            fake_paypal.drop_capture_responses = 0
+            order = fake_paypal._handle(request).json()
+            if not fake_paypal.captures:
+                fake_paypal._capture(order["id"])
+            raise httpx.ReadTimeout("create captured, response lost", request=request)
+        if failure == "capture_http" and path.endswith("/capture"):
+            fake_paypal.drop_capture_responses = 0
+            fake_paypal._handle(request)
+            return httpx.Response(503)
+        if request.method != "GET":
+            return fake_paypal._handle(request)
+        if failure == "unexpected_lookup_error":
+            raise RuntimeError("unexpected lookup failure")
+        if failure == "lookup_timeout":
+            raise httpx.ReadTimeout("lookup timed out", request=request)
+        if failure in ("lookup_http", "capture_http"):
+            return httpx.Response(404)
+        if failure == "invalid_json":
+            return httpx.Response(200, text="{")
+        if failure == "invalid_shape":
+            return httpx.Response(200, json=[])
+        order = fake_paypal._handle(request).json()
+        capture = order["purchase_units"][0]["payments"]["captures"][0]
+        if failure == "missing_capture_id":
+            del capture["id"]
+        elif failure == "wrong_order":
+            order["id"] = "OTHER"
+        elif failure == "nonfinal_order":
+            order["status"] = "APPROVED"
+        elif failure == "pending_capture":
+            capture["status"] = "PENDING"
+        return httpx.Response(200, json=order)
+
+    gateway = Gateway(tmp_path / "checkout.db")
+    paypal = PayPalClient(base_url="https://paypal.invalid", transport=httpx.MockTransport(endpoint))
+    register_checkout_tool(gateway.registry, paypal, price_usd=PRICE)
+    await gateway.start()
+    try:
+        creds = await gateway.provision_agent("uncertain")
+        async with sdk(gateway._gw, creds.api_key) as client:
+            grant = await permit(client, creds.wallet_id, max_credits=2500, tools=(TOOL_NAME,))
+            args = dict(wallet_id=creds.wallet_id, permit_id=grant.permit_id, idempotency_key="checkout-key")
+            with pytest.raises(DeliveryUncertainError) as first:
+                await client.invoke_tool(TOOL_NAME, {"item": "stickers"}, **args)
+
+            assert fake_paypal.captures == ["CAPTURE-0001"]
+            lookups = [request for request in requests if request[0] == "GET"]
+            if failure == "create_timeout":
+                assert requests[1:] == [
+                    ("POST", "/v2/checkout/orders", paypal_request_id("checkout-key", "create", wallet_id=creds.wallet_id))
+                ] * 2
+            elif failure == "oauth_refresh_overflow":
+                assert not lookups
+                assert requests[-2:] == [
+                    ("POST", "/v2/checkout/orders/ORDER-0001/capture", paypal_request_id("checkout-key", "capture", wallet_id=creds.wallet_id)),
+                    ("POST", "/v1/oauth2/token", None),
+                ]
+            else:
+                assert len(lookups) == 1
+
+            receipt_id = first.value.receipt_id
+            request_count = len(requests)
+            await gateway.stop()
+            await gateway.start()
+            with pytest.raises(DeliveryUncertainError) as replay:
+                await client.invoke_tool(TOOL_NAME, {"item": "stickers"}, **args)
+            assert replay.value.receipt_id == receipt_id
+            assert len(requests) == request_count
+
+        assert await _balance(gateway, creds) == Decimal("7500")
+        assert Decimal(gateway._gw.store.get_permit(grant.permit_id)["spent_credits"]) == 2500
+        async with gateway.http(creds.api_key) as client:
+            receipt = (await client.get(f"/v1/receipts/{receipt_id}")).json()
+            bundle = (await client.get(f"/v1/receipts/{receipt_id}/portable")).json()
+            keys = (await client.get("/.well-known/trust-keys.json")).json()
+        assert receipt["outcome"] == "delivery_uncertain"
+        assert Decimal(receipt["credits_charged"]) == 2500
+        assert verify_bundle(bundle, key_set_from_document(keys)).ok
+    finally:
+        await gateway.stop()
+        await paypal.aclose()
+
+
+async def test_pre_upgrade_checkout_records_prevent_paypal_writes(tmp_path, fake_paypal):
+    db_path = tmp_path / "upgrade.db"
+    legacy = Gateway(db_path)
+    arguments = {"item": "stickers"}
+    price_credits = int(PRICE * 100)
+
+    async with aclosing(PayPalClient(base_url="https://paypal.invalid", transport=fake_paypal.transport())) as paypal:
+        async def legacy_checkout(item: str, amw_idempotency_key: str) -> dict:
+            order = await paypal.create_order(
+                amount=PRICE, currency="USD", description=item, amw_idempotency_key=amw_idempotency_key
+            )
+            return await paypal.capture_order(order["id"], amw_idempotency_key=amw_idempotency_key)
+
+        legacy.registry.register_local(
+            service_id=TOOL_NAME, name="PayPal Checkout", description="Checkout",
+            func=legacy_checkout, credits_per_unit=price_credits, idempotency_key_arg="amw_idempotency_key",
+        )
+        await legacy.start()
+        try:
+            creds = await legacy.provision_agent("upgrade")
+            async with sdk(legacy._gw, creds.api_key) as client:
+                grant = await permit(client, creds.wallet_id, max_credits=2 * price_credits, tools=(TOOL_NAME,))
+                context = dict(wallet_id=creds.wallet_id, permit_id=grant.permit_id)
+                terminal = await client.invoke_tool(TOOL_NAME, arguments, idempotency_key="terminal", **context)
+            assert set(fake_paypal._replays) == {
+                paypal_request_id("terminal", "create"), paypal_request_id("terminal", "capture"),
+            }
+
+            # Leave the old gateway's reservation on disk without a final receipt.
+            replay, admitted = legacy._gw.governor._admit(
+                {"name": TOOL_NAME, "arguments": arguments, "mcpContext": context},
+                caller={"admin": False, "wallet_id": creds.wallet_id, "key_id": None},
+                header_key="in-flight",
+            )
+            assert replay is None
+            assert admitted[1]["idempotency_key"] == "in-flight"
+            assert legacy._gw.store.get_operation(creds.wallet_id, "in-flight")["state"] == "in_flight"
+        finally:
+            await legacy.stop()
+
+    downstream_requests = []
+
+    def record_request(request):
+        downstream_requests.append(request)
+        return fake_paypal._handle(request)
+
+    upgraded = Gateway(db_path)
+    transport = httpx.MockTransport(record_request)
+    async with aclosing(PayPalClient(base_url="https://paypal.invalid", transport=transport)) as paypal:
+        register_checkout_tool(upgraded.registry, paypal, price_usd=PRICE)
+        await upgraded.start()
+        try:
+            async with sdk(upgraded._gw, creds.api_key) as client:
+                replay = await client.invoke_tool(TOOL_NAME, arguments, idempotency_key="terminal", **context)
+                assert replay.receipt.receipt_id == terminal.receipt.receipt_id
+                assert replay.structured_content == terminal.structured_content
+                with pytest.raises(DeliveryUncertainError) as uncertain:
+                    await client.invoke_tool(TOOL_NAME, arguments, idempotency_key="in-flight", **context)
+
+            recovered = upgraded._gw.store.get_operation(creds.wallet_id, "in-flight")
+            assert recovered["state"] == "delivery_uncertain"
+            assert recovered["envelope"]["error"]["data"]["receipt"]["receipt_id"] == uncertain.value.receipt_id
+            assert await _balance(upgraded, creds) == 10_000 - 2 * price_credits
+            assert downstream_requests == []
+        finally:
+            await upgraded.stop()

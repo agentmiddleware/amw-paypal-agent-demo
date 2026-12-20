@@ -120,7 +120,7 @@ async def run_checkout_agent(
                 attempts=attempt,
             )
         except AgentMiddlewareError as exc:
-            # Tool failed (the gateway refunded the charge) or the gateway refused the call.
+            # Includes delivery_uncertain, which the gateway records with a held charge.
             return CheckoutOutcome(
                 status="failed",
                 tool_call_id=call.id,

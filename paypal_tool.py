@@ -18,8 +18,9 @@ from typing import Any
 from b2a_sdk.decorators import mcp_tool
 
 from mini_gateway import ToolRegistry
+from mini_gateway.governance import ToolDeliveryUncertain
 
-from paypal_client import PayPalClient, PayPalError
+from paypal_client import PayPalClient, PayPalWriteUncertain, first_capture_id
 
 TOOL_NAME = "paypal_checkout"
 TOOL_DESCRIPTION = "Create and capture one PayPal sandbox order for the listed item."
@@ -40,31 +41,49 @@ def build_checkout_tool(paypal: PayPalClient, *, price_usd: Decimal, currency: s
         credits_per_unit=float(usd_to_credits(price_usd)),
         unit_name="checkout",
     )
-    async def paypal_checkout(item: str, amw_idempotency_key: str) -> dict[str, Any]:
-        order = await paypal.create_order(
-            amount=price_usd,
-            currency=currency,
-            description=item,
-            amw_idempotency_key=amw_idempotency_key,
-        )
+    async def paypal_checkout(item: str, amw_idempotency_key: str, amw_wallet_id: str) -> dict[str, Any]:
+        try:
+            order = await paypal.create_order(
+                amount=price_usd,
+                currency=currency,
+                description=item,
+                amw_idempotency_key=amw_idempotency_key,
+                wallet_id=amw_wallet_id,
+            )
+        except PayPalWriteUncertain:
+            raise ToolDeliveryUncertain("PayPal create outcome is unknown") from None
+
+        order_id = order["id"]
+        looked_up = False
         if order.get("status") == "COMPLETED":
-            captured = order  # captured in one step (card payment source)
+            captured = order
         else:
             try:
-                captured = await paypal.capture_order(order["id"], amw_idempotency_key=amw_idempotency_key)
-            except PayPalError as exc:
-                # No response does not mean no capture. Raising here makes the gateway
-                # refund the credits, so first ask PayPal what happened.
-                if not exc.ambiguous:
-                    raise
-                captured = await paypal.get_order(order["id"])
-        capture = _first_capture(captured)
-        if captured.get("status") != "COMPLETED" or capture.get("status") not in ("COMPLETED", "PENDING"):
-            raise PayPalError(f"PayPal order {order['id']} was not captured")
+                captured = await paypal.capture_order(
+                    order_id, amw_idempotency_key=amw_idempotency_key, wallet_id=amw_wallet_id
+                )
+            except PayPalWriteUncertain:
+                looked_up = True
+                try:
+                    captured = await paypal.get_order(order_id)
+                except Exception:
+                    # With the capture outcome unknown, any lookup failure leaves
+                    # the charge held. Cancellation still reaches the gateway.
+                    raise ToolDeliveryUncertain("PayPal capture lookup failed") from None
+        capture_id = first_capture_id(captured)
+        capture_status = _first_capture(captured).get("status")
+        accepted_statuses = ("COMPLETED",) if looked_up else ("COMPLETED", "PENDING")
+        if (
+            captured.get("id") != order_id
+            or captured.get("status") != "COMPLETED"
+            or capture_id is None
+            or capture_status not in accepted_statuses
+        ):
+            raise ToolDeliveryUncertain("PayPal capture outcome is unknown")
         return {
-            "order_id": captured.get("id", order["id"]),
-            "capture_id": capture.get("id"),
-            "capture_status": capture.get("status"),
+            "order_id": order_id,
+            "capture_id": capture_id,
+            "capture_status": capture_status,
             "status": captured.get("status"),
             "amount": f"{price_usd:.2f}",
             "currency": currency,
@@ -76,7 +95,8 @@ def build_checkout_tool(paypal: PayPalClient, *, price_usd: Decimal, currency: s
 
 def _first_capture(order: dict[str, Any]) -> dict[str, Any]:
     try:
-        return order["purchase_units"][0]["payments"]["captures"][0]
+        capture = order["purchase_units"][0]["payments"]["captures"][0]
+        return capture if isinstance(capture, dict) else {}
     except (KeyError, IndexError, TypeError):
         return {}
 
@@ -95,4 +115,5 @@ def register_checkout_tool(registry: ToolRegistry, paypal: PayPalClient, *, pric
         unit_name=meta["unit_name"],
         # The gateway fills this in from the call's own idempotency key.
         idempotency_key_arg="amw_idempotency_key",
+        wallet_id_arg="amw_wallet_id",
     )
