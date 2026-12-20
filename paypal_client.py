@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import time
 from decimal import Decimal
 from typing import Any
@@ -45,10 +46,15 @@ class PayPalError(Exception):
         status_code: int | None = None,
         ambiguous: bool = False,
         name: object = None,
+        order_id: object = None,
     ) -> None:
         self.name = name if isinstance(name, str) and name in _SAFE_ERROR_NAMES else None
         super().__init__(f"{message} ({self.name})" if self.name else message)
         self.status_code = status_code
+        # Keep a bounded reconciliation reference out of the exception text.
+        self.order_id = (
+            order_id if isinstance(order_id, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", order_id) else None
+        )
         # True when we cannot rule out a completed side effect.
         self.ambiguous = ambiguous
 
@@ -181,8 +187,15 @@ class PayPalClient:
                     raise PayPalError(f"PayPal unreachable on {path}", ambiguous=True) from None
         # A refusal on a retry cannot rule out a previous successful write.
         result = self._check(path, response, first_write=attempt == 1)
-        if attempt > 1 and path.endswith("/capture") and not completed_capture_id(result):
-            raise PayPalError("Inconclusive PayPal capture retry", ambiguous=True)
+        if attempt > 1 and not completed_capture_id(result):
+            if path.endswith("/capture"):
+                raise PayPalError("Inconclusive PayPal capture retry", ambiguous=True)
+            # An order with a card can capture during creation. After a lost
+            # reply, neither a decline nor a stale CREATED state rules that out.
+            if "payment_source" in json:
+                raise PayPalError(
+                    "Inconclusive PayPal card order retry", ambiguous=True, order_id=result.get("id")
+                )
         return result
 
     async def get_order(self, order_id: str) -> dict[str, Any]:

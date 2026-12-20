@@ -306,6 +306,63 @@ async def test_create_can_capture_in_one_step(live_gateway, fake_paypal, paypal,
     assert outcome.status == ("captured" if mode == "completed" else "delivery_uncertain")
 
 
+@pytest.mark.parametrize("reply", ["declined", "created", "malformed", "completed"])
+async def test_card_create_retry_after_lost_capture(live_gateway, fake_paypal, paypal, monkeypatch, reply):
+    original_create = fake_paypal._create
+    original_post = paypal._http.post
+    monkeypatch.setattr(paypal, "_card_number", "offline-placeholder")
+    monkeypatch.setattr(paypal, "_card_expiry", "offline-placeholder")
+    requests = []
+
+    def create(body):
+        assert "card" in body["payment_source"]
+        _, order = original_create(body)
+        return fake_paypal._capture(order["id"])
+
+    async def post(path, **kwargs):
+        response = await original_post(path, **kwargs)
+        if path != "/v2/checkout/orders":
+            return response
+        requests.append(kwargs["headers"]["PayPal-Request-Id"])
+        if len(requests) == 1:
+            raise httpx.ReadTimeout("lost card payment reply")
+        order = response.json()
+        unit = order["purchase_units"][0]
+        if reply == "declined":
+            unit["payments"]["captures"][0]["status"] = "DECLINED"
+        elif reply in ("created", "malformed"):
+            if reply == "malformed":
+                order["id"] = "invalid order reference"
+            order["status"] = "CREATED"
+            del unit["payments"]
+        return httpx.Response(200, json=order)
+
+    monkeypatch.setattr(fake_paypal, "_create", create)
+    monkeypatch.setattr(paypal._http, "post", post)
+    creds, args = await _prepare(live_gateway, "card-retry")
+    if reply == "completed":
+        result = await _invoke(live_gateway, creds, args)
+        assert result.receipt.outcome == "success"
+    else:
+        with pytest.raises(DeliveryUncertainError) as first:
+            await _invoke(live_gateway, creds, args)
+        with pytest.raises(DeliveryUncertainError) as replay:
+            await _invoke(live_gateway, creds, args)
+        assert first.value.receipt_id == replay.value.receipt_id
+        store = live_gateway._gw.store
+        assert Decimal(store.get_permit(args["permit_id"])["spent_credits"]) == 2500
+        op = store.get_operation(creds.wallet_id, "purchase")
+        data = op["envelope"]["error"]["data"]
+        if reply == "malformed":
+            assert "provider_reference" not in data
+        else:
+            assert data["provider_reference"] in fake_paypal.orders
+    assert len(requests) == 2 and requests[0] == requests[1]
+    assert len(fake_paypal.captures) == 1
+    assert paypal.capture_requests == 0
+    assert await _balance(live_gateway, creds) == 7500
+
+
 async def test_restart_during_capture_cannot_sign_a_second_outcome(live_gateway, fake_paypal, paypal, monkeypatch):
     entered = asyncio.Event()
     release = asyncio.Event()

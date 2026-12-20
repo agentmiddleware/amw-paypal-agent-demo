@@ -88,7 +88,7 @@ def build_checkout_tool(paypal: PayPalClient, *, price_usd: Decimal, currency: s
         except PayPalError as exc:
             if not exc.ambiguous:
                 raise  # Refused before dispatch or explicitly declined.
-            raise DeliveryUncertain(provider_reference=order_id) from exc
+            raise DeliveryUncertain(provider_reference=order_id or exc.order_id) from exc
         except DeliveryUncertain:
             raise
         except Exception as exc:
